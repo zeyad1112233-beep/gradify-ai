@@ -239,3 +239,67 @@ def delete_task(project_id: int, task_id: int, db: Session = Depends(get_db)):
     task = get_task_or_404(project_id, task_id, db)
     db.delete(task)
     db.commit()
+
+
+
+@router.post("/{project_id}/modules/{module_id}/tasks/regenerate", response_model=list[TaskOut], status_code=201)
+def regenerate_module_tasks(project_id: int, module_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    module = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.id == module_id, ProjectModule.project_id == project_id)
+        .first()
+    )
+    if not module or module.status == "Rejected":
+        raise HTTPException(status_code=404, detail="Module not found or rejected")
+
+    items = generate_tasks(
+        [{"id": module.id, "name": module.name, "description": module.description, "priority": module.priority}]
+    )
+    items = [i for i in items if i["module_id"] == module_id]
+    if not items:
+        raise HTTPException(status_code=502, detail="AI did not return tasks, try again")
+
+    kept = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.project_id == project_id)
+        .filter(~((ProjectTask.module_id == module_id) & (ProjectTask.status == "AI-Generated")))
+        .all()
+    )
+    taken = {t.title for t in kept}
+    items = [i for i in items if i["title"] not in taken]
+
+    titles = {i["title"] for i in items}
+    graph = {}
+    for i in items:
+        i["depends_on"] = [d for d in i["depends_on"] if d in titles and d != i["title"]]
+        graph[i["title"]] = i["depends_on"]
+    for i in items:
+        if has_cycle(graph, i["title"]):
+            i["depends_on"] = []
+            graph[i["title"]] = []
+
+    db.query(ProjectTask).filter(
+        ProjectTask.project_id == project_id,
+        ProjectTask.module_id == module_id,
+        ProjectTask.status == "AI-Generated",
+    ).delete(synchronize_session=False)
+
+    saved = []
+    for item in items:
+        task = ProjectTask(
+            project_id=project_id,
+            module_id=module_id,
+            title=item["title"],
+            description=item["description"],
+            estimate_hours=item["estimate_hours"],
+            priority=item["priority"],
+            status="AI-Generated",
+            depends_on=json.dumps(item["depends_on"]),
+        )
+        db.add(task)
+        saved.append(task)
+    db.commit()
+    for task in saved:
+        db.refresh(task)
+    return [to_out(t) for t in saved]
