@@ -137,3 +137,15 @@ class ChatIn(BaseModel):
 
 class ChatOut(BaseModel):
     answer: str
+
+
+class MeetingIn(BaseModel):
+    notes: str
+
+
+class MeetingOut(BaseModel):
+    id: int
+    summary: str | None = None
+    decisions: list[str] = []
+    action_items: list[str] = []
+    created_at: datetime

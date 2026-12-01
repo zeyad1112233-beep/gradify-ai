@@ -72,3 +72,15 @@ class ProjectTask(Base):
     depends_on = Column(Text, nullable=True)
     priority = Column(Text, default="Medium")
     status = Column(Text, default="AI-Generated")
+
+
+class ProjectMeeting(Base):
+    __tablename__ = "project_meetings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    notes = Column(Text, nullable=False)
+    summary = Column(Text, nullable=True)
+    decisions = Column(Text, nullable=True)
+    action_items = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
