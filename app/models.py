@@ -53,6 +53,11 @@ class ProjectModule(Base):
     analysis_id = Column(Integer, ForeignKey("project_analyses.id"), nullable=False)
     name = Column(Text, nullable=False)
     description = Column(Text, nullable=True)
+    priority = Column(Text, nullable=True)
+    requirement_mapping = Column(Text, nullable=True)
+    depends_on = Column(Text, nullable=True)
+    status = Column(Text, default="AI-Generated")
+    reasoning = Column(Text, nullable=True)
 
 
 class ProjectTask(Base):

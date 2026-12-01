@@ -47,10 +47,16 @@ class AnalysisOut(BaseModel):
     created_at: datetime
 
 
+
 class ModuleOut(BaseModel):
     id: int
     name: str
     description: str | None = None
+    priority: str = "Medium"
+    status: str = "AI-Generated"
+    requirements: list[str] = []
+    depends_on: list[str] = []
+    reasoning: str | None = None
 
 
 class TaskOut(BaseModel):
