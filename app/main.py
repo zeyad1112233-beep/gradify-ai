@@ -3,10 +3,19 @@ from fastapi import FastAPI
 from app import models
 from app.database import Base, engine
 from app.routers import projects, srs, analyzer, modules, tasks, roadmap, chat, meetings, recommendations
+from fastapi.middleware.cors import CORSMiddleware
 
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Gradify AI")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 app.include_router(projects.router)
 app.include_router(srs.router)
 app.include_router(analyzer.router)
