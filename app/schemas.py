@@ -1,6 +1,7 @@
 from datetime import datetime
-
+from typing import Literal
 from pydantic import BaseModel, Field
+
 
 
 class ProjectCreate(BaseModel):
@@ -19,3 +20,7 @@ class ProjectOut(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class ProjectReview(BaseModel):
+    decision: Literal["Approved", "Rejected"]
