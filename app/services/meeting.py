@@ -1,6 +1,4 @@
-import json
-
-from app.services.llm import ask_llm
+from app.services.llm import ask_llm_json
 
 
 def summarize_meeting(notes: str) -> dict:
@@ -14,9 +12,7 @@ def summarize_meeting(notes: str) -> dict:
         + notes[:15000]
     )
     try:
-        raw = ask_llm(prompt).strip()
-        raw = raw[raw.find("{"): raw.rfind("}") + 1]
-        data = json.loads(raw)
+        data = ask_llm_json(prompt)
         return {
             "summary": str(data.get("summary", ""))[:1500],
             "decisions": [str(d) for d in data.get("decisions", [])][:20],
