@@ -188,3 +188,22 @@ def delete_session(project_id: int, session_id: int, db: Session = Depends(get_d
     db.commit()
     return {"deleted": True}
 
+
+@router.get("/{project_id}/chat/suggestions")
+def chat_suggestions(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    modules = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.project_id == project_id, ProjectModule.status != "Rejected")
+        .order_by(ProjectModule.id)
+        .all()
+    )
+    suggestions = [
+        "What are the modules in this project?",
+        "What are the highest priority tasks?",
+        "How long will the project take?",
+        "What are the main risks or ambiguities in the SRS?",
+    ]
+    for m in modules[:3]:
+        suggestions.append("Explain the " + m.name + " module and its tasks")
+    return {"suggestions": suggestions}
