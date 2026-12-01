@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, Field
-
+from datetime import date
 
 
 class ProjectCreate(BaseModel):
@@ -100,6 +100,8 @@ class TaskUpdate(BaseModel):
     depends_on: list[str] | None = None
 
 
+
+
 class RoadmapItemOut(BaseModel):
     task_id: int
     module_id: int
@@ -108,4 +110,21 @@ class RoadmapItemOut(BaseModel):
     start_day: int
     end_day: int
     depends_on: list[str] = []
+    is_critical: bool = False
+    start_date: date | None = None
+    end_date: date | None = None
 
+
+class MilestoneOut(BaseModel):
+    module_id: int
+    start_day: int
+    end_day: int
+    end_date: date | None = None
+
+
+class RoadmapOut(BaseModel):
+    total_days: int
+    finish_date: date | None = None
+    warning: str | None = None
+    milestones: list[MilestoneOut]
+    items: list[RoadmapItemOut]

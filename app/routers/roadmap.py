@@ -1,18 +1,25 @@
+
 import json
+from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Project, ProjectTask
-from app.schemas import RoadmapItemOut
-from app.services.roadmap import build_roadmap
+from app.schemas import RoadmapOut
+from app.services.roadmap import build_roadmap, enrich
 
 router = APIRouter(prefix="/api/v1/projects", tags=["Roadmap"])
 
 
-@router.get("/{project_id}/roadmap", response_model=list[RoadmapItemOut])
-def get_roadmap(project_id: int, db: Session = Depends(get_db)):
+@router.get("/{project_id}/roadmap", response_model=RoadmapOut)
+def get_roadmap(
+    project_id: int,
+    start_date: date | None = None,
+    deadline: date | None = None,
+    db: Session = Depends(get_db),
+):
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -31,4 +38,11 @@ def get_roadmap(project_id: int, db: Session = Depends(get_db)):
         }
         for r in rows
     ]
-    return [RoadmapItemOut(**item) for item in build_roadmap(tasks)]
+    data = enrich(build_roadmap(tasks), start_date)
+
+    warning = None
+    if deadline and data["finish_date"] and data["finish_date"] > deadline:
+        late = (data["finish_date"] - deadline).days
+        warning = f"Project finishes {late} days after the deadline"
+    data["warning"] = warning
+    return data

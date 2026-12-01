@@ -1,4 +1,5 @@
 import math
+from datetime import timedelta
 
 HOURS_PER_DAY = 6
 
@@ -29,3 +30,44 @@ def build_roadmap(tasks: list[dict]) -> list[dict]:
             break
 
     return result
+
+
+
+def enrich(items: list[dict], start_date=None) -> dict:
+    by_title = {i["title"]: i for i in items}
+    last = max(items, key=lambda i: i["end_day"])
+    critical = set()
+    cur = last
+    while cur:
+        critical.add(cur["title"])
+        nxt = None
+        for d in cur["depends_on"]:
+            dep = by_title.get(d)
+            if dep and dep["end_day"] == cur["start_day"] - 1:
+                nxt = dep
+                break
+        cur = nxt
+
+    def to_date(day):
+        return start_date + timedelta(days=day - 1) if start_date else None
+
+    for i in items:
+        i["is_critical"] = i["title"] in critical
+        i["start_date"] = to_date(i["start_day"])
+        i["end_date"] = to_date(i["end_day"])
+
+    modules = {}
+    for i in items:
+        m = modules.setdefault(i["module_id"], {"start": i["start_day"], "end": i["end_day"]})
+        m["start"] = min(m["start"], i["start_day"])
+        m["end"] = max(m["end"], i["end_day"])
+    milestones = [
+        {"module_id": k, "start_day": v["start"], "end_day": v["end"], "end_date": to_date(v["end"])}
+        for k, v in sorted(modules.items(), key=lambda kv: kv[1]["end"])
+    ]
+    return {
+        "total_days": last["end_day"],
+        "finish_date": to_date(last["end_day"]),
+        "milestones": milestones,
+        "items": items,
+    }
