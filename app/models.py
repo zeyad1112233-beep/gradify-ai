@@ -1,0 +1,33 @@
+from datetime import datetime
+
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
+from app.database import Base
+
+
+class Project(Base):
+    __tablename__ = "projects"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(255), nullable=False)
+    code = Column(String(50), nullable=True)
+    project_type = Column(String(50), nullable=True)
+    status = Column(String(50), nullable=True)
+    academic_year_id = Column(Integer, nullable=True)
+    # additions (not in SRS, needed by the AI roadmap)
+    start_date = Column(DateTime, nullable=True)
+    deadline = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SRSDocument(Base):
+    __tablename__ = "srs_documents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    file_name = Column(String(255), nullable=False)
+    file_path = Column(String(500), nullable=False)
+    file_size = Column(Integer, nullable=True)
+    version = Column(String(20), default="v1.0")
+    status = Column(String(30), default="UPLOADED")
+    uploaded_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
