@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Project, SRSDocument
 from app.schemas import SRSOut
+from app.services.text_extractor import extract_text
 
 router = APIRouter(prefix="/api/v1/projects", tags=["SRS"])
 
@@ -36,8 +37,21 @@ async def upload_srs(project_id: int, file: UploadFile = File(...), db: Session 
         file_name=file.filename,
         file_path=path,
         file_size=len(content),
+        extracted_text=extract_text(path, ext),
     )
     db.add(doc)
     db.commit()
     db.refresh(doc)
     return doc
+
+
+@router.get("/{project_id}/srs/{srs_id}/text")
+def get_srs_text(project_id: int, srs_id: int, db: Session = Depends(get_db)):
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.id == srs_id, SRSDocument.project_id == project_id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="SRS not found")
+    return {"id": doc.id, "characters": len(doc.extracted_text or ""), "text": doc.extracted_text}

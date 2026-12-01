@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 from app.database import Base
 
 
@@ -31,3 +31,4 @@ class SRSDocument(Base):
     status = Column(String(30), default="UPLOADED")
     uploaded_by = Column(String(100), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    extracted_text = Column(Text, nullable=True)
