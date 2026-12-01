@@ -2,13 +2,14 @@ from fastapi import FastAPI
 
 from app import models
 from app.database import Base, engine
-from app.routers import projects, srs
+from app.routers import projects, srs, analyzer
 
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Gradify AI")
 app.include_router(projects.router)
 app.include_router(srs.router)
+app.include_router(analyzer.router)
 
 
 @app.get("/")

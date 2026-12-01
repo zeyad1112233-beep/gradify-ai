@@ -32,3 +32,14 @@ class SRSDocument(Base):
     uploaded_by = Column(String(100), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     extracted_text = Column(Text, nullable=True)
+
+
+class ProjectAnalysis(Base):
+    __tablename__ = "project_analyses"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    srs_id = Column(Integer, ForeignKey("srs_documents.id"), nullable=False)
+    summary = Column(Text, nullable=True)
+    requirements = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

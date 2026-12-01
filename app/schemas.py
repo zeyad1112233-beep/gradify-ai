@@ -38,3 +38,10 @@ class SRSOut(BaseModel):
     model_config = {"from_attributes": True}
 
     
+class AnalysisOut(BaseModel):
+    id: int
+    project_id: int
+    srs_id: int
+    summary: str | None = None
+    requirements: list[str]
+    created_at: datetime
