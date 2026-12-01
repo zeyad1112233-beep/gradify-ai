@@ -133,11 +133,13 @@ class RoadmapOut(BaseModel):
 
 class ChatIn(BaseModel):
     question: str
+    session_id: int | None = None
 
 
 class ChatOut(BaseModel):
+    session_id: int
     answer: str
-
+    sources: list[str] = []
 
 class MeetingIn(BaseModel):
     notes: str
