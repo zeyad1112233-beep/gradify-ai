@@ -60,3 +60,13 @@ class TaskOut(BaseModel):
     description: str | None = None
     estimate_hours: int | None = None
     depends_on: list[str] = []
+
+
+class RoadmapItemOut(BaseModel):
+    task_id: int
+    module_id: int
+    title: str
+    estimate_hours: int
+    start_day: int
+    end_day: int
+    depends_on: list[str] = []
