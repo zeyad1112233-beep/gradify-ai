@@ -24,3 +24,17 @@ class ProjectOut(BaseModel):
 
 class ProjectReview(BaseModel):
     decision: Literal["Approved", "Rejected"]
+
+
+class SRSOut(BaseModel):
+    id: int
+    project_id: int
+    file_name: str
+    file_size: int | None = None
+    version: str | None = None
+    status: str | None = None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
