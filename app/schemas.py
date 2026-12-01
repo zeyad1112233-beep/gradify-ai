@@ -149,3 +149,9 @@ class MeetingOut(BaseModel):
     decisions: list[str] = []
     action_items: list[str] = []
     created_at: datetime
+
+
+class RecommendationOut(BaseModel):
+    title: str
+    reason: str
+    priority: str
