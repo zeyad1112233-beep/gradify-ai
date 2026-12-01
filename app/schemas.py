@@ -51,3 +51,12 @@ class ModuleOut(BaseModel):
     id: int
     name: str
     description: str | None = None
+
+
+class TaskOut(BaseModel):
+    id: int
+    module_id: int
+    title: str
+    description: str | None = None
+    estimate_hours: int | None = None
+    depends_on: list[str] = []

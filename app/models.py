@@ -53,3 +53,15 @@ class ProjectModule(Base):
     analysis_id = Column(Integer, ForeignKey("project_analyses.id"), nullable=False)
     name = Column(Text, nullable=False)
     description = Column(Text, nullable=True)
+
+
+class ProjectTask(Base):
+    __tablename__ = "project_tasks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    module_id = Column(Integer, ForeignKey("project_modules.id"), nullable=False)
+    title = Column(Text, nullable=False)
+    description = Column(Text, nullable=True)
+    estimate_hours = Column(Integer, nullable=True)
+    depends_on = Column(Text, nullable=True)

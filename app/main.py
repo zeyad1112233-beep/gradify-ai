@@ -2,7 +2,7 @@ from fastapi import FastAPI
 
 from app import models
 from app.database import Base, engine
-from app.routers import projects, srs, analyzer, modules
+from app.routers import projects, srs, analyzer, modules, tasks
 
 Base.metadata.create_all(bind=engine)
 
@@ -11,6 +11,7 @@ app.include_router(projects.router)
 app.include_router(srs.router)
 app.include_router(analyzer.router)
 app.include_router(modules.router)
+app.include_router(tasks.router)
 
 
 @app.get("/")
