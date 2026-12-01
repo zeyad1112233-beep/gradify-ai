@@ -18,7 +18,10 @@ def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Project not found")
 
     modules = (
-        db.query(ProjectModule).filter(ProjectModule.project_id == project_id).all()
+        db.query(ProjectModule)
+        .filter(ProjectModule.project_id == project_id)
+        .filter(ProjectModule.status != "Rejected")
+        .all()
     )
     if not modules:
         raise HTTPException(status_code=400, detail="Generate modules first")

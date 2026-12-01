@@ -59,6 +59,9 @@ class ModuleOut(BaseModel):
     reasoning: str | None = None
 
 
+
+
+
 class TaskOut(BaseModel):
     id: int
     module_id: int
@@ -76,3 +79,14 @@ class RoadmapItemOut(BaseModel):
     start_day: int
     end_day: int
     depends_on: list[str] = []
+
+class ModuleCreate(BaseModel):
+    name: str
+    description: str | None = None
+    priority: str = "Medium"
+
+
+class ModuleUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    priority: str | None = None
