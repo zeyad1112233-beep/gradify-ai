@@ -70,3 +70,5 @@ class ProjectTask(Base):
     description = Column(Text, nullable=True)
     estimate_hours = Column(Integer, nullable=True)
     depends_on = Column(Text, nullable=True)
+    priority = Column(Text, default="Medium")
+    status = Column(Text, default="AI-Generated")

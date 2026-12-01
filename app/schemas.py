@@ -59,6 +59,16 @@ class ModuleOut(BaseModel):
     reasoning: str | None = None
 
 
+class ModuleCreate(BaseModel):
+    name: str
+    description: str | None = None
+    priority: str = "Medium"
+
+
+class ModuleUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    priority: str | None = None
 
 
 
@@ -68,7 +78,26 @@ class TaskOut(BaseModel):
     title: str
     description: str | None = None
     estimate_hours: int | None = None
+    priority: str = "Medium"
+    status: str = "AI-Generated"
     depends_on: list[str] = []
+
+
+class TaskCreate(BaseModel):
+    module_id: int
+    title: str
+    description: str | None = None
+    estimate_hours: int | None = None
+    priority: str = "Medium"
+    depends_on: list[str] = []
+
+
+class TaskUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    estimate_hours: int | None = None
+    priority: str | None = None
+    depends_on: list[str] | None = None
 
 
 class RoadmapItemOut(BaseModel):
@@ -80,13 +109,3 @@ class RoadmapItemOut(BaseModel):
     end_day: int
     depends_on: list[str] = []
 
-class ModuleCreate(BaseModel):
-    name: str
-    description: str | None = None
-    priority: str = "Medium"
-
-
-class ModuleUpdate(BaseModel):
-    name: str | None = None
-    description: str | None = None
-    priority: str | None = None

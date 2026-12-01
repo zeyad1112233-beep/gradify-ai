@@ -5,17 +5,91 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Project, ProjectModule, ProjectTask
-from app.schemas import TaskOut
+from app.schemas import TaskCreate, TaskOut, TaskUpdate
 from app.services.tasks import generate_tasks
 
 router = APIRouter(prefix="/api/v1/projects", tags=["AI Tasks"])
 
+PRIORITIES = {"high": "High", "medium": "Medium", "low": "Low"}
 
-@router.post("/{project_id}/tasks/generate", response_model=list[TaskOut], status_code=201)
-def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
+
+def to_out(task: ProjectTask) -> TaskOut:
+    return TaskOut(
+        id=task.id,
+        module_id=task.module_id,
+        title=task.title,
+        description=task.description,
+        estimate_hours=task.estimate_hours,
+        priority=task.priority or "Medium",
+        status=task.status or "AI-Generated",
+        depends_on=json.loads(task.depends_on or "[]"),
+    )
+
+
+def get_project_or_404(project_id: int, db: Session) -> Project:
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+def get_task_or_404(project_id: int, task_id: int, db: Session) -> ProjectTask:
+    get_project_or_404(project_id, db)
+    task = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.id == task_id, ProjectTask.project_id == project_id)
+        .first()
+    )
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
+def clean_priority(value: str) -> str:
+    result = PRIORITIES.get(value.strip().lower())
+    if not result:
+        raise HTTPException(status_code=400, detail="Priority must be High, Medium or Low")
+    return result
+
+
+def has_cycle(graph: dict, start: str) -> bool:
+    stack = list(graph.get(start, []))
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if node == start:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(graph.get(node, []))
+    return False
+
+
+def check_dependencies(db: Session, project_id: int, title: str, deps: list[str], exclude_id: int | None = None):
+    others = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.project_id == project_id, ProjectTask.status != "Rejected")
+        .all()
+    )
+    graph = {}
+    for t in others:
+        if t.id != exclude_id:
+            graph[t.title] = json.loads(t.depends_on or "[]")
+    if title in graph:
+        raise HTTPException(status_code=409, detail="Task title already exists")
+    for d in deps:
+        if d == title or d not in graph:
+            raise HTTPException(status_code=400, detail="Unknown dependency: " + d)
+    graph[title] = deps
+    if has_cycle(graph, title):
+        raise HTTPException(status_code=400, detail="Circular dependency")
+    
+
+
+@router.post("/{project_id}/tasks/generate", response_model=list[TaskOut], status_code=201)
+def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
 
     modules = (
         db.query(ProjectModule)
@@ -27,10 +101,28 @@ def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Generate modules first")
 
     items = generate_tasks(
-        [{"id": m.id, "name": m.name, "description": m.description} for m in modules]
+        [
+            {"id": m.id, "name": m.name, "description": m.description, "priority": m.priority}
+            for m in modules
+        ]
     )
     if not items:
         raise HTTPException(status_code=502, detail="AI did not return tasks, try again")
+
+    titles = {i["title"] for i in items}
+    graph = {}
+    for i in items:
+        i["depends_on"] = [d for d in i["depends_on"] if d in titles and d != i["title"]]
+        graph[i["title"]] = i["depends_on"]
+    for i in items:
+        if has_cycle(graph, i["title"]):
+            i["depends_on"] = []
+            graph[i["title"]] = []
+
+    db.query(ProjectTask).filter(
+        ProjectTask.project_id == project_id,
+        ProjectTask.status == "AI-Generated",
+    ).delete(synchronize_session=False)
 
     saved = []
     for item in items:
@@ -40,23 +132,110 @@ def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
             title=item["title"],
             description=item["description"],
             estimate_hours=item["estimate_hours"],
+            priority=item["priority"],
+            status="AI-Generated",
             depends_on=json.dumps(item["depends_on"]),
         )
         db.add(task)
-        saved.append((task, item["depends_on"]))
+        saved.append(task)
     db.commit()
-
-    result = []
-    for task, deps in saved:
+    for task in saved:
         db.refresh(task)
-        result.append(
-            TaskOut(
-                id=task.id,
-                module_id=task.module_id,
-                title=task.title,
-                description=task.description,
-                estimate_hours=task.estimate_hours,
-                depends_on=deps,
-            )
-        )
-    return result
+    return [to_out(t) for t in saved]
+
+
+@router.get("/{project_id}/tasks", response_model=list[TaskOut])
+def list_project_tasks(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    tasks = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.project_id == project_id)
+        .order_by(ProjectTask.id)
+        .all()
+    )
+    return [to_out(t) for t in tasks]
+
+
+
+@router.post("/{project_id}/tasks", response_model=TaskOut, status_code=201)
+def add_task(project_id: int, body: TaskCreate, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    module = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.id == body.module_id, ProjectModule.project_id == project_id)
+        .first()
+    )
+    if not module or module.status == "Rejected":
+        raise HTTPException(status_code=400, detail="Module not found or rejected")
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title is required")
+    check_dependencies(db, project_id, title, body.depends_on)
+
+    task = ProjectTask(
+        project_id=project_id,
+        module_id=body.module_id,
+        title=title,
+        description=body.description,
+        estimate_hours=body.estimate_hours,
+        priority=clean_priority(body.priority),
+        status="Accepted",
+        depends_on=json.dumps(body.depends_on),
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return to_out(task)
+
+
+@router.patch("/{project_id}/tasks/{task_id}", response_model=TaskOut)
+def edit_task(project_id: int, task_id: int, body: TaskUpdate, db: Session = Depends(get_db)):
+    task = get_task_or_404(project_id, task_id, db)
+
+    new_title = task.title
+    if body.title is not None:
+        new_title = body.title.strip()
+        if not new_title:
+            raise HTTPException(status_code=400, detail="Title cannot be empty")
+    new_deps = body.depends_on if body.depends_on is not None else json.loads(task.depends_on or "[]")
+    if body.title is not None or body.depends_on is not None:
+        check_dependencies(db, project_id, new_title, new_deps, exclude_id=task.id)
+
+    task.title = new_title
+    task.depends_on = json.dumps(new_deps)
+    if body.description is not None:
+        task.description = body.description
+    if body.estimate_hours is not None:
+        task.estimate_hours = body.estimate_hours
+    if body.priority is not None:
+        task.priority = clean_priority(body.priority)
+    if task.status == "AI-Generated":
+        task.status = "Edited"
+    db.commit()
+    db.refresh(task)
+    return to_out(task)
+
+
+@router.post("/{project_id}/tasks/{task_id}/accept", response_model=TaskOut)
+def accept_task(project_id: int, task_id: int, db: Session = Depends(get_db)):
+    task = get_task_or_404(project_id, task_id, db)
+    task.status = "Accepted"
+    db.commit()
+    db.refresh(task)
+    return to_out(task)
+
+
+@router.post("/{project_id}/tasks/{task_id}/reject", response_model=TaskOut)
+def reject_task(project_id: int, task_id: int, db: Session = Depends(get_db)):
+    task = get_task_or_404(project_id, task_id, db)
+    task.status = "Rejected"
+    db.commit()
+    db.refresh(task)
+    return to_out(task)
+
+
+@router.delete("/{project_id}/tasks/{task_id}", status_code=204)
+def delete_task(project_id: int, task_id: int, db: Session = Depends(get_db)):
+    task = get_task_or_404(project_id, task_id, db)
+    db.delete(task)
+    db.commit()
