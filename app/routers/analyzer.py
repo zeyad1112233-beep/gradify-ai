@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Project, ProjectAnalysis, SRSDocument
-from app.schemas import AnalysisOut
+from app.schemas import AnalysisOut, AnalysisUpdate
 from app.services.analyzer import analyze_with_llm
 
 router = APIRouter(prefix="/api/v1/projects", tags=["AI Analyzer"])
@@ -43,5 +43,39 @@ def analyze_project(project_id: int, db: Session = Depends(get_db)):
         srs_id=analysis.srs_id,
         summary=analysis.summary,
         requirements=result["requirements"],
+        created_at=analysis.created_at,
+    )
+
+@router.patch("/{project_id}/analysis", response_model=AnalysisOut)
+def edit_analysis(project_id: int, body: AnalysisUpdate, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    analysis = (
+        db.query(ProjectAnalysis)
+        .filter(ProjectAnalysis.project_id == project_id)
+        .order_by(ProjectAnalysis.id.desc())
+        .first()
+    )
+    if not analysis:
+        raise HTTPException(status_code=404, detail="Run analyze first")
+
+    if body.summary is not None:
+        analysis.summary = body.summary.strip()
+    if body.requirements is not None:
+        cleaned = [r.strip() for r in body.requirements if r.strip()]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="Requirements cannot be empty")
+        analysis.requirements = json.dumps(cleaned)
+    db.commit()
+    db.refresh(analysis)
+
+    return AnalysisOut(
+        id=analysis.id,
+        project_id=analysis.project_id,
+        srs_id=analysis.srs_id,
+        summary=analysis.summary,
+        requirements=json.loads(analysis.requirements or "[]"),
         created_at=analysis.created_at,
     )

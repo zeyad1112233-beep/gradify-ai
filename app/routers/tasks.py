@@ -300,6 +300,16 @@ def regenerate_module_tasks(project_id: int, module_id: int, db: Session = Depen
         db.add(task)
         saved.append(task)
     db.commit()
+
+    everything = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    live = {t.title for t in everything}
+    for t in everything:
+        deps = json.loads(t.depends_on or "[]")
+        fixed = [d for d in deps if d in live]
+        if fixed != deps:
+            t.depends_on = json.dumps(fixed)
+    db.commit()
+
     for task in saved:
         db.refresh(task)
     return [to_out(t) for t in saved]

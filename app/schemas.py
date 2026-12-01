@@ -181,3 +181,8 @@ class InsightEdit(BaseModel):
 class RoadmapTaskUpdate(BaseModel):
     start_date: str | None = None
     end_date: str | None = None
+
+
+class AnalysisUpdate(BaseModel):
+    summary: str | None = None
+    requirements: list[str] | None = None
