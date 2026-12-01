@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Project, ProjectAnalysis, SRSDocument
 from app.schemas import AnalysisOut
-from app.services.analyzer import analyze_text
+from app.services.analyzer import analyze_with_llm
 
 router = APIRouter(prefix="/api/v1/projects", tags=["AI Analyzer"])
 
@@ -26,7 +26,7 @@ def analyze_project(project_id: int, db: Session = Depends(get_db)):
     if not srs or not srs.extracted_text:
         raise HTTPException(status_code=400, detail="Upload an SRS first")
 
-    result = analyze_text(srs.extracted_text)
+    result = analyze_with_llm(srs.extracted_text)
     analysis = ProjectAnalysis(
         project_id=project_id,
         srs_id=srs.id,
