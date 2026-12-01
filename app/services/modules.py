@@ -16,9 +16,12 @@ def generate_modules(requirements: list[str]) -> list[dict]:
     numbered = "\n".join(f"{i}. {r}" for i, r in enumerate(requirements, start=1))
     prompt = (
         "You are a senior software architect. Convert the requirements below "
-        "into 3 to 6 logical, high-level project modules.\n"
+        "into 8 to 12 focused project modules, one per major capability "
+        "(for example upload, analysis, planning, roadmap, chat, meetings, recommendations).\n"
+        "- A module must cover at most 8 requirements. Split bigger groups.\n"
         "Rules:\n"
-        "- Module names must be short and unique.\n"
+        "- Module names must be 2 to 4 words, in Title Case, descriptive and unique "
+        "(for example: SRS Upload and Validation).\n"
         "- priority is exactly one of: High, Medium, Low.\n"
         "- requirement_ids lists the requirement numbers each module covers. "
         "Every requirement must belong to at least one module.\n"
@@ -63,7 +66,7 @@ def generate_modules(requirements: list[str]) -> list[dict]:
         names = {m["name"] for m in modules}
         for m in modules:
             m["depends_on"] = [d for d in m["depends_on"] if d in names and d != m["name"]]
-        return modules[:8]
+            return modules[:12]
     except Exception as e:
         print("LLM ERROR:", repr(e))
         return []
