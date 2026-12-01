@@ -1,16 +1,16 @@
-
 import json
 import os
 import re
 import time
 
 from google import genai
+from google.genai import types
 from dotenv import load_dotenv
 
 load_dotenv()
 
 
-def ask_llm(prompt: str, retries: int = 2) -> str:
+def ask_llm(prompt: str, retries: int = 2, json_mode: bool = False) -> str:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not set in .env")
@@ -18,10 +18,19 @@ def ask_llm(prompt: str, retries: int = 2) -> str:
     client = genai.Client(api_key=api_key)
     model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 
+    config = None
+    if json_mode:
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2,
+        )
+
     last_error = None
     for attempt in range(retries + 1):
         try:
-            response = client.models.generate_content(model=model, contents=prompt)
+            response = client.models.generate_content(
+                model=model, contents=prompt, config=config
+            )
             text = response.text
             if text and text.strip():
                 return text
@@ -49,7 +58,7 @@ def ask_llm_json(prompt: str, retries: int = 2):
     text = prompt
     last_error = None
     for attempt in range(retries + 1):
-        raw = ask_llm(text, retries=1)
+        raw = ask_llm(text, retries=1, json_mode=True)
         try:
             return extract_json(raw)
         except Exception as e:

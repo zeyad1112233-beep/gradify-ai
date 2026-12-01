@@ -1,11 +1,11 @@
-import json
-
-from app.services.llm import ask_llm
+from app.services.llm import ask_llm_json
 
 
 def build_facts(data: dict, days_available: int | None) -> str:
     items = data["items"]
-    critical = [i["title"] for i in items if i["is_critical"]]
+    critical_items = [i for i in items if i["is_critical"]]
+    critical = [i["title"] for i in critical_items]
+    critical_hours = sum(i["estimate_hours"] for i in critical_items)
     longest = sorted(items, key=lambda i: i["estimate_hours"], reverse=True)[:3]
     total_hours = sum(i["estimate_hours"] for i in items)
     off_path = [i["title"] for i in items if not i["is_critical"]]
@@ -13,8 +13,8 @@ def build_facts(data: dict, days_available: int | None) -> str:
         f"Total tasks: {len(items)}",
         f"Total estimated hours: {total_hours}",
         f"Planned duration: {data['total_days']} days",
-        "Critical path (any delay here delays the whole project): "
-        + ", ".join(critical),
+        f"Critical path: {len(critical)} tasks, {critical_hours} hours "
+        "(any delay here delays the whole project): " + ", ".join(critical),
         "Longest tasks: "
         + ", ".join(f"{t['title']} ({t['estimate_hours']}h)" for t in longest),
         "Tasks with slack (not on critical path): " + ", ".join(off_path),
@@ -30,24 +30,39 @@ def build_facts(data: dict, days_available: int | None) -> str:
 
 def make_recommendations(facts: str) -> list[dict]:
     prompt = (
-        "You are a senior project manager. Based ONLY on these project facts, give "
-        "3 to 5 practical recommendations ordered by importance. Return ONLY a valid "
-        'JSON list. Each item has "title" (short), "reason" (1 to 2 sentences using '
-        'the numbers and task names from the facts) and "priority" (High, Medium or '
-        "Low). Do not invent facts.\n\n" + facts
+        "You are a senior project manager advising a student software team. "
+        "Based ONLY on the project facts below, give 3 to 5 practical, specific "
+        "recommendations ordered by importance.\n"
+        "Rules:\n"
+        "- Every recommendation must name at least one task from the facts and "
+        "use its numbers (hours, days, counts).\n"
+        "- Each recommendation must be a concrete action the team can do this "
+        "week (for example: start a task earlier, split it, assign two people, "
+        "move spare capacity from a task with slack).\n"
+        "- Do NOT mention any tool, product, software or external service "
+        "(no Slack, Jira, Trello, etc.). Do not invent facts, dates or people.\n"
+        "- Do not give generic advice like 'communicate more' or 'monitor progress'.\n"
+        "- priority is High only for critical path tasks or when the plan is "
+        "longer than the available days. Otherwise Medium or Low.\n"
+        'Return ONLY a valid JSON list. Each item has "title" (max 8 words), '
+        '"reason" (1 to 2 sentences) and "priority" (High, Medium or Low).\n\n'
+        "Project facts:\n" + facts
     )
     try:
-        raw = ask_llm(prompt).strip()
-        raw = raw[raw.find("["): raw.rfind("]") + 1]
-        items = json.loads(raw)
-        return [
-            {
-                "title": str(i["title"])[:150],
-                "reason": str(i.get("reason", "")),
-                "priority": str(i.get("priority", "Medium")),
-            }
-            for i in items
-        ][:6]
+        items = ask_llm_json(prompt)
+        results = []
+        for i in items:
+            priority = str(i.get("priority", "Medium")).capitalize()
+            if priority not in ("High", "Medium", "Low"):
+                priority = "Medium"
+            results.append(
+                {
+                    "title": str(i["title"])[:150],
+                    "reason": str(i.get("reason", "")),
+                    "priority": priority,
+                }
+            )
+        return results[:6]
     except Exception as e:
         print("LLM ERROR:", repr(e))
         return [
