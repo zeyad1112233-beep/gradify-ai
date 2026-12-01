@@ -2,7 +2,7 @@ from fastapi import FastAPI
 
 from app import models
 from app.database import Base, engine
-from app.routers import projects, srs, analyzer, modules, tasks, roadmap
+from app.routers import projects, srs, analyzer, modules, tasks, roadmap, chat
 
 Base.metadata.create_all(bind=engine)
 
@@ -13,6 +13,7 @@ app.include_router(analyzer.router)
 app.include_router(modules.router)
 app.include_router(tasks.router)
 app.include_router(roadmap.router)
+app.include_router(chat.router)
 
 
 @app.get("/")

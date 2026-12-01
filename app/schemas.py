@@ -128,3 +128,12 @@ class RoadmapOut(BaseModel):
     warning: str | None = None
     milestones: list[MilestoneOut]
     items: list[RoadmapItemOut]
+
+
+
+class ChatIn(BaseModel):
+    question: str
+
+
+class ChatOut(BaseModel):
+    answer: str
