@@ -1,7 +1,4 @@
-
-import json
-
-from app.services.llm import ask_llm
+from app.services.llm import ask_llm_json
 
 PRIORITIES = {"high": "High", "medium": "Medium", "low": "Low"}
 
@@ -35,9 +32,7 @@ def generate_modules(requirements: list[str]) -> list[dict]:
         + numbered
     )
     try:
-        raw = ask_llm(prompt).strip()
-        raw = raw[raw.find("["): raw.rfind("]") + 1]
-        items = json.loads(raw)
+        items = ask_llm_json(prompt)
 
         modules = []
         seen = set()
@@ -66,10 +61,7 @@ def generate_modules(requirements: list[str]) -> list[dict]:
         names = {m["name"] for m in modules}
         for m in modules:
             m["depends_on"] = [d for d in m["depends_on"] if d in names and d != m["name"]]
-            return modules[:12]
+        return modules[:12]
     except Exception as e:
         print("LLM ERROR:", repr(e))
         return []
-
-
-

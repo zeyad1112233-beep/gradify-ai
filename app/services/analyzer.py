@@ -1,7 +1,6 @@
-import json
 import re
 
-from app.services.llm import ask_llm
+from app.services.llm import ask_llm_json
 
 
 def analyze_text(text: str) -> dict:
@@ -12,7 +11,6 @@ def analyze_text(text: str) -> dict:
     ]
     summary = " ".join(sentences[:3])[:500]
     return {"summary": summary, "requirements": requirements[:30]}
-
 
 
 def pick_module_text(text: str, number: str = "05") -> str:
@@ -39,6 +37,7 @@ def pick_module_text(text: str, number: str = "05") -> str:
     end = min(ends) if ends else len(rest)
     return rest[:end][:40000]
 
+
 def analyze_with_llm(text: str) -> dict:
     section = pick_module_text(text)
     print("SECTION LENGTH:", len(section))
@@ -57,9 +56,7 @@ def analyze_with_llm(text: str) -> dict:
         "text, do not invent anything.\n\n" + section
     )
     try:
-        raw = ask_llm(prompt).strip()
-        raw = raw[raw.find("{"): raw.rfind("}") + 1]
-        data = json.loads(raw)
+        data = ask_llm_json(prompt)
         reqs = [str(r) for r in data.get("requirements", [])][:80]
         print("REQUIREMENTS:", len(reqs))
         return {

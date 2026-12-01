@@ -1,6 +1,4 @@
-import json
-
-from app.services.llm import ask_llm
+from app.services.llm import ask_llm_json
 
 PRIORITIES = {"high": "High", "medium": "Medium", "low": "Low"}
 
@@ -21,11 +19,9 @@ def generate_tasks(modules: list[dict]) -> list[dict]:
         "form a cycle. Use only what the modules describe.\n\n" + listing
     )
     try:
-        raw = ask_llm(prompt).strip()
-        raw = raw[raw.find("["): raw.rfind("]") + 1]
         valid_ids = {m["id"] for m in modules}
         tasks = []
-        for i in json.loads(raw):
+        for i in ask_llm_json(prompt):
             if int(i["module_id"]) not in valid_ids:
                 continue
             tasks.append(
