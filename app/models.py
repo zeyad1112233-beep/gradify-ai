@@ -84,3 +84,16 @@ class ProjectMeeting(Base):
     decisions = Column(Text, nullable=True)
     action_items = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectInsight(Base):
+    __tablename__ = "project_insights"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    actors = Column(Text, nullable=True)
+    technologies = Column(Text, nullable=True)
+    dependencies = Column(Text, nullable=True)
+    ambiguities = Column(Text, nullable=True)
+    missing_info = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

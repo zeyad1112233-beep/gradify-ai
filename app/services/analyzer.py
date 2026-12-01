@@ -14,17 +14,30 @@ def analyze_text(text: str) -> dict:
     return {"summary": summary, "requirements": requirements[:30]}
 
 
-def pick_module_text(text: str, number: str = "05") -> str:
-    parts = re.split(r"(?=MODULE\s*0?\d)", text, flags=re.IGNORECASE)
-    wanted = [
-        p for p in parts
-        if re.match(rf"\s*MODULE\s*0?{int(number)}\b", p, re.IGNORECASE)
-        and len(p) > 300
-    ]
-    if wanted:
-        return "\n".join(wanted)[:30000]
-    return text[:20000]
 
+def pick_module_text(text: str, number: str = "05") -> str:
+    n = int(number)
+    starts = [
+        m.start()
+        for m in re.finditer(rf"MODULE\s*0?{n}\b", text, re.IGNORECASE)
+        if m.start() > 3000
+    ]
+    if not starts:
+        return text[:20000]
+    start = starts[0]
+    rest = text[start:]
+    ends = []
+    for pattern in (
+        rf"MODULE\s*0?{n + 1}\b",
+        r"Documentation\s*&\s*Diagram",
+        r"Documentation\s*Home",
+        r"Page\s*96\b",
+    ):
+        m = re.search(pattern, rest, re.IGNORECASE)
+        if m and m.start() > 500:
+            ends.append(m.start())
+    end = min(ends) if ends else len(rest)
+    return rest[:end][:40000]
 
 def analyze_with_llm(text: str) -> dict:
     section = pick_module_text(text)

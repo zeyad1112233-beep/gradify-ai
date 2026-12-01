@@ -155,3 +155,21 @@ class RecommendationOut(BaseModel):
     title: str
     reason: str
     priority: str
+
+
+class InsightOut(BaseModel):
+    id: int
+    actors: list[str] = []
+    technologies: list[str] = []
+    dependencies: list[str] = []
+    ambiguities: list[str] = []
+    missing_info: list[str] = []
+    created_at: datetime
+
+
+class InsightEdit(BaseModel):
+    actors: list[str] | None = None
+    technologies: list[str] | None = None
+    dependencies: list[str] | None = None
+    ambiguities: list[str] | None = None
+    missing_info: list[str] | None = None
