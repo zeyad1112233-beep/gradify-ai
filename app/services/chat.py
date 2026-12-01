@@ -24,3 +24,4 @@ def answer_question(question: str, context: str, history: list[dict] | None = No
         "QUESTION: " + question
     )
     return ask_llm(prompt)
+
