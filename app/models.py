@@ -43,3 +43,13 @@ class ProjectAnalysis(Base):
     summary = Column(Text, nullable=True)
     requirements = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectModule(Base):
+    __tablename__ = "project_modules"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    analysis_id = Column(Integer, ForeignKey("project_analyses.id"), nullable=False)
+    name = Column(Text, nullable=False)
+    description = Column(Text, nullable=True)

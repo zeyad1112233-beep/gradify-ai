@@ -45,3 +45,9 @@ class AnalysisOut(BaseModel):
     summary: str | None = None
     requirements: list[str]
     created_at: datetime
+
+
+class ModuleOut(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
