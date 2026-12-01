@@ -131,3 +131,12 @@ class SRSChunk(Base):
 
 
 
+class RoadmapOverride(Base):
+    __tablename__ = "roadmap_overrides"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    task_id = Column(Integer, nullable=False)
+    start_date = Column(Text, nullable=True)
+    end_date = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

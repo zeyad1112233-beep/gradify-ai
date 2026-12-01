@@ -175,3 +175,9 @@ class InsightEdit(BaseModel):
     dependencies: list[str] | None = None
     ambiguities: list[str] | None = None
     missing_info: list[str] | None = None
+
+
+
+class RoadmapTaskUpdate(BaseModel):
+    start_date: str | None = None
+    end_date: str | None = None
