@@ -140,3 +140,15 @@ class RoadmapOverride(Base):
     start_date = Column(Text, nullable=True)
     end_date = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectRecommendation(Base):
+    __tablename__ = "project_recommendations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    title = Column(Text, nullable=False)
+    reason = Column(Text, default="")
+    priority = Column(Text, default="Medium")
+    status = Column(Text, default="New")
+    created_at = Column(DateTime, default=datetime.utcnow)
