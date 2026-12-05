@@ -8,17 +8,27 @@
 body{font-family:system-ui,Segoe UI,Arial;margin:0;background:#0f1115;color:#e8eaf0}
 header{padding:14px 18px;background:#171a21;border-bottom:1px solid #2a2f3a}
 h1{font-size:17px;margin:0}
-main{display:grid;grid-template-columns:300px 1fr;gap:16px;padding:16px;align-items:start}
+main{display:grid;grid-template-columns:290px 1fr;gap:16px;padding:16px;align-items:start}
 .card{background:#171a21;border:1px solid #2a2f3a;border-radius:10px;padding:14px}
 h2{font-size:13px;margin:0 0 10px;color:#9aa4b8;font-weight:600}
+h3{font-size:12px;margin:16px 0 8px;color:#9aa4b8;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 button{background:#3b82f6;color:#fff;border:0;border-radius:6px;padding:7px 11px;cursor:pointer;font-size:13px}
 button:hover{background:#2f6fd0}
+button.alt{background:#242a35}
 input{background:#0f1115;border:1px solid #2a2f3a;color:#e8eaf0;border-radius:6px;padding:7px;width:100%;box-sizing:border-box;font-size:13px}
 .item{padding:7px 8px;border-radius:6px;cursor:pointer;border:1px solid transparent;font-size:13px}
 .item:hover{background:#1d222c}
 .item.on{border-color:#3b82f6;background:#1d222c}
 pre{background:#0b0d11;padding:10px;border-radius:8px;overflow:auto;max-height:60vh;font-size:12px;margin:0}
-.row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #232833;vertical-align:top}
+th{color:#9aa4b8;font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+tr:hover td{background:#1a1f28}
+.tag{display:inline-block;background:#242a35;border-radius:4px;padding:1px 6px;font-size:11px;color:#b9c2d0}
+.crit{color:#f59e0b}
+.muted{color:#7c8798}
+.big{font-size:20px;font-weight:600}
 </style>
 </head>
 <body>
@@ -36,35 +46,42 @@ pre{background:#0b0d11;padding:10px;border-radius:8px;overflow:auto;max-height:6
     <h2 id="ptitle">Pick a project</h2>
     <div id="actions" hidden>
       <div class="row">
-        <input type="file" id="srs">
+        <input type="file" id="srs" style="max-width:230px">
         <button onclick="uploadSrs()">Upload SRS</button>
       </div>
       <div class="row">
-        <button onclick="post('analyze')">Analyze</button>
-        <button onclick="post('modules/generate')">Generate modules</button>
-        <button onclick="post('tasks/generate')">Generate tasks</button>
-        <button onclick="get('roadmap')">Roadmap</button>
+        <button onclick="run('analyze','raw')">Analyze</button>
+        <button onclick="run('modules/generate','modules')">Generate modules</button>
+        <button onclick="run('tasks/generate','tasks')">Generate tasks</button>
+        <button class="alt" onclick="run('modules','modules','GET')">Show modules</button>
+        <button class="alt" onclick="run('tasks','tasks','GET')">Show tasks</button>
       </div>
+      <h3>Roadmap</h3>
+      <div class="row">
+        <input type="date" id="startDate" style="max-width:160px" title="Start date">
+        <input type="date" id="deadline" style="max-width:160px" title="Deadline (optional)">
+        <button onclick="roadmap()">Build roadmap</button>
+      </div>
+      <div class="row muted" style="font-size:11.5px">Start date defaults to today if left empty.</div>
     </div>
-    <pre id="out">—</pre>
+    <div id="view"></div>
   </div>
 </main>
 <script>
 const API = '/api/v1/projects';
 let current = null;
+const state = { modules: [], tasks: [], roadmap: null, raw: null };
 const $ = s => document.querySelector(s);
-const out = $('#out');
-const show = v => out.textContent = (typeof v === 'string') ? v : JSON.stringify(v, null, 2);
+const view = $('#view');
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 async function req(url, opts) {
   const r = await fetch(url, opts);
   const t = await r.text();
-  if (!r.ok) throw new Error(r.status + ' ' + t);
+  if (!r.ok) throw new Error(r.status + ' ' + t.slice(0, 400));
   try { return JSON.parse(t); } catch { return t; }
 }
-
 const listOf = d => Array.isArray(d) ? d : (d.items || d.projects || d.data || []);
-
 async function loadList() {
   const box = $('#list');
   try {
@@ -85,7 +102,8 @@ function select(p) {
   current = p.id;
   $('#ptitle').textContent = 'Project #' + p.id + ' · ' + (p.title || '');
   $('#actions').hidden = false;
-  show(p);
+  state.modules = []; state.tasks = []; state.roadmap = null; state.raw = p;
+  showRaw();
   loadList();
 }
 
@@ -93,10 +111,10 @@ async function createProject() {
   const title = $('#title').value.trim();
   if (!title) return;
   try {
-    show(await req(API, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({title})}));
+    state.raw = await req(API, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({title})});
     $('#title').value = '';
-    loadList();
-  } catch (e) { show(e.message); }
+    showRaw(); loadList();
+  } catch (e) { showError(e); }
 }
 
 async function uploadSrs() {
@@ -104,19 +122,73 @@ async function uploadSrs() {
   if (!f || !current) return;
   const fd = new FormData();
   fd.append('file', f);
-  try { show(await req(API + '/' + current + '/srs', {method:'POST', body: fd})); }
-  catch (e) { show(e.message); }
-}
-async function post(path) {
-  if (!current) return;
-  try { show(await req(API + '/' + current + '/' + path, {method:'POST'})); }
-  catch (e) { show(e.message); }
+  try { state.raw = await req(API + '/' + current + '/srs', {method:'POST', body: fd}); showRaw(); }
+  catch (e) { showError(e); }
 }
 
-async function get(path) {
+async function run(path, target, method) {
   if (!current) return;
-  try { show(await req(API + '/' + current + '/' + path)); }
-  catch (e) { show(e.message); }
+  try {
+    const data = await req(API + '/' + current + '/' + path, {method: method || 'POST'});
+    if (target === 'modules') { state.modules = listOf(data); showModules(); }
+    else if (target === 'tasks') { state.tasks = listOf(data); showTasks(); }
+    else { state.raw = data; showRaw(); }
+  } catch (e) { showError(e); }
+}
+
+async function roadmap() {
+  if (!current) return;
+  const sd = $('#startDate').value, dl = $('#deadline').value;
+  const qs = [];
+  if (sd) qs.push('start_date=' + sd);
+  if (dl) qs.push('deadline=' + dl);
+  try {
+    state.roadmap = await req(API + '/' + current + '/roadmap' + (qs.length ? '?' + qs.join('&') : ''));
+    showRoadmap();
+  } catch (e) { showError(e); }
+}
+
+function showRaw() { view.innerHTML = '<pre>' + esc(JSON.stringify(state.raw, null, 2)) + '</pre>'; }
+function showError(e) { view.innerHTML = '<pre class="crit">' + esc(e.message) + '</pre>'; }
+
+function showModules() {
+  if (!state.modules.length) { view.innerHTML = '<p class="muted">No modules yet.</p>'; return; }
+  let h = '<h3>' + state.modules.length + ' modules</h3><table><tr><th>#</th><th>Module</th><th>Priority</th><th>Depends on</th><th>Req.</th></tr>';
+  state.modules.forEach((m, i) => {
+    h += '<tr><td class="muted">' + (i + 1) + '</td><td><b>' + esc(m.name || m.title) + '</b><br><span class="muted">' + esc(m.description) + '</span></td>'
+      + '<td><span class="tag">' + esc(m.priority || '-') + '</span></td>'
+      + '<td class="muted">' + esc((m.depends_on || []).join(', ') || '—') + '</td>'
+      + '<td class="muted">' + ((m.requirements || []).length || '-') + '</td></tr>';
+  });
+  view.innerHTML = h + '</table>';
+}
+
+function showTasks() {
+  if (!state.tasks.length) { view.innerHTML = '<p class="muted">No tasks yet.</p>'; return; }
+  const total = state.tasks.reduce((s, t) => s + (t.estimate_hours || 0), 0);
+  let h = '<h3>' + state.tasks.length + ' tasks · ' + total + ' hours</h3><table><tr><th>#</th><th>Task</th><th>Role</th><th>Hours</th><th>Depends on</th></tr>';
+  state.tasks.forEach((t, i) => {
+    h += '<tr><td class="muted">' + (i + 1) + '</td><td><b>' + esc(t.title) + '</b><br><span class="muted">' + esc(t.description) + '</span></td>'
+      + '<td><span class="tag">' + esc(t.role || '-') + '</span></td>'
+      + '<td>' + (t.estimate_hours || 0) + '</td>'
+      + '<td class="muted">' + esc((t.depends_on || []).join(', ') || '—') + '</td></tr>';
+  });
+  view.innerHTML = h + '</table>';
+}
+function showRoadmap() {
+  const r = state.roadmap;
+  if (!r) { view.innerHTML = '<p class="muted">No roadmap yet.</p>'; return; }
+  let h = '<h3>Roadmap</h3><div class="row"><span class="big">' + (r.total_days || 0) + ' days</span>'
+    + '<span class="muted">finish: ' + esc(r.finish_date || '—') + '</span></div>';
+  if (r.warning) h += '<p class="crit">' + esc(r.warning) + '</p>';
+  h += '<table><tr><th>Task</th><th>Start</th><th>End</th><th>Days</th><th>Critical</th></tr>';
+  (r.items || []).forEach(t => {
+    h += '<tr><td>' + esc(t.title) + '</td><td class="muted">' + esc(t.start_date || '—') + '</td>'
+      + '<td class="muted">' + esc(t.end_date || '—') + '</td>'
+      + '<td>' + (t.start_day != null ? (t.end_day - t.start_day + 1) : '-') + '</td>'
+      + '<td>' + (t.is_critical ? '<span class="crit">critical</span>' : '') + '</td></tr>';
+  });
+  view.innerHTML = h + '</table>';
 }
 
 loadList();

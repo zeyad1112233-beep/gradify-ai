@@ -66,7 +66,7 @@ def get_roadmap(
     deadline: date | None = None,
     db: Session = Depends(get_db),
 ):
-    _, data = build_data(project_id, start_date, deadline, db)
+    _, data = build_data(project_id, start_date or date.today(), deadline, db)
     return data
 
 
