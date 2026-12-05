@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gradify AI</title>
+<style>
+body{font-family:system-ui,Segoe UI,Arial;margin:0;background:#0f1115;color:#e8eaf0}
+header{padding:14px 18px;background:#171a21;border-bottom:1px solid #2a2f3a}
+h1{font-size:17px;margin:0}
+main{display:grid;grid-template-columns:300px 1fr;gap:16px;padding:16px;align-items:start}
+.card{background:#171a21;border:1px solid #2a2f3a;border-radius:10px;padding:14px}
+h2{font-size:13px;margin:0 0 10px;color:#9aa4b8;font-weight:600}
+button{background:#3b82f6;color:#fff;border:0;border-radius:6px;padding:7px 11px;cursor:pointer;font-size:13px}
+button:hover{background:#2f6fd0}
+input{background:#0f1115;border:1px solid #2a2f3a;color:#e8eaf0;border-radius:6px;padding:7px;width:100%;box-sizing:border-box;font-size:13px}
+.item{padding:7px 8px;border-radius:6px;cursor:pointer;border:1px solid transparent;font-size:13px}
+.item:hover{background:#1d222c}
+.item.on{border-color:#3b82f6;background:#1d222c}
+pre{background:#0b0d11;padding:10px;border-radius:8px;overflow:auto;max-height:60vh;font-size:12px;margin:0}
+.row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<header><h1>Gradify · AI Workspace</h1></header>
+<main>
+  <div class="card">
+    <h2>Projects</h2>
+    <div id="list">Loading…</div>
+    <div class="row">
+      <input id="title" placeholder="New project title">
+      <button onclick="createProject()">Add</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2 id="ptitle">Pick a project</h2>
+    <div id="actions" hidden>
+      <div class="row">
+        <input type="file" id="srs">
+        <button onclick="uploadSrs()">Upload SRS</button>
+      </div>
+      <div class="row">
+        <button onclick="post('analyze')">Analyze</button>
+        <button onclick="post('modules/generate')">Generate modules</button>
+        <button onclick="post('tasks/generate')">Generate tasks</button>
+        <button onclick="get('roadmap')">Roadmap</button>
+      </div>
+    </div>
+    <pre id="out">—</pre>
+  </div>
+</main>
+<script>
+const API = '/api/v1/projects';
+let current = null;
+const $ = s => document.querySelector(s);
+const out = $('#out');
+const show = v => out.textContent = (typeof v === 'string') ? v : JSON.stringify(v, null, 2);
+
+async function req(url, opts) {
+  const r = await fetch(url, opts);
+  const t = await r.text();
+  if (!r.ok) throw new Error(r.status + ' ' + t);
+  try { return JSON.parse(t); } catch { return t; }
+}
+
+const listOf = d => Array.isArray(d) ? d : (d.items || d.projects || d.data || []);
+
+async function loadList() {
+  const box = $('#list');
+  try {
+    const items = listOf(await req(API));
+    box.innerHTML = '';
+    if (!items.length) { box.textContent = 'No projects yet.'; return; }
+    items.forEach(p => {
+      const el = document.createElement('div');
+      el.className = 'item' + (current === p.id ? ' on' : '');
+      el.textContent = '#' + p.id + ' · ' + (p.title || p.name || 'untitled');
+      el.onclick = () => select(p);
+      box.appendChild(el);
+    });
+  } catch (e) { box.textContent = e.message; }
+}
+
+function select(p) {
+  current = p.id;
+  $('#ptitle').textContent = 'Project #' + p.id + ' · ' + (p.title || '');
+  $('#actions').hidden = false;
+  show(p);
+  loadList();
+}
+
+async function createProject() {
+  const title = $('#title').value.trim();
+  if (!title) return;
+  try {
+    show(await req(API, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({title})}));
+    $('#title').value = '';
+    loadList();
+  } catch (e) { show(e.message); }
+}
+
+async function uploadSrs() {
+  const f = $('#srs').files[0];
+  if (!f || !current) return;
+  const fd = new FormData();
+  fd.append('file', f);
+  try { show(await req(API + '/' + current + '/srs', {method:'POST', body: fd})); }
+  catch (e) { show(e.message); }
+}
+async function post(path) {
+  if (!current) return;
+  try { show(await req(API + '/' + current + '/' + path, {method:'POST'})); }
+  catch (e) { show(e.message); }
+}
+
+async function get(path) {
+  if (!current) return;
+  try { show(await req(API + '/' + current + '/' + path)); }
+  catch (e) { show(e.message); }
+}
+
+loadList();
+</script>
+</body>
+</html>

@@ -37,3 +37,10 @@ async def root():
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+# GRADIFY_UI
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+app.mount("/static", StaticFiles(directory="static"), name="static")
+@app.get("/ui", include_in_schema=False)
+def gradify_ui():
+    return FileResponse("static/index.html")
