@@ -14,7 +14,7 @@ def generate_modules(requirements: list[str]) -> list[dict]:
     prompt = (
         "You are a senior software architect. Convert the requirements below "
         "into 8 to 12 focused project modules, one per major capability "
-        "(for example upload, analysis, planning, roadmap, chat, meetings, recommendations).\n"
+        "a user can perform or the system must provide.\n"
         "- A module must cover at most 8 requirements. Split bigger groups.\n"
         "Rules:\n"
         "- Module names must be 2 to 4 words, in Title Case, descriptive and unique "
@@ -26,6 +26,8 @@ def generate_modules(requirements: list[str]) -> list[dict]:
         "architectural constraint, otherwise an empty list. No circular dependencies.\n"
         "- reasoning is one short sentence explaining the grouping.\n"
         "- Use only the requirements given. Do not invent features.\n"
+        "- Never turn a non-functional requirement into a module. Performance, reliability, security, usability, scalability, availability, maintainability, compatibility, accessibility, portability, offline behaviour, response time and data integrity are quality constraints on every module, not capabilities. Attach them to the module they constrain instead.\n"
+        "- Every module must be something a user or the code can DO. If a name reads like a quality goal (for example Performance Optimization), it is not a module.\n"
         "Return ONLY a valid JSON list in exactly this format:\n"
         + EXAMPLE
         + "\n\nRequirements:\n"

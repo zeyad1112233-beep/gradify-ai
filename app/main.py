@@ -2,7 +2,7 @@ from fastapi import FastAPI
 
 from app import models
 from app.database import Base, engine
-from app.routers import projects, srs, analyzer, modules, tasks, roadmap, chat, meetings, recommendations, insights
+from app.routers import projects, srs, analyzer, modules, tasks, roadmap, chat, meetings, recommendations, insights, idea
 from fastapi.middleware.cors import CORSMiddleware
 
 Base.metadata.create_all(bind=engine)
@@ -26,6 +26,7 @@ app.include_router(chat.router)
 app.include_router(meetings.router)
 app.include_router(recommendations.router)
 app.include_router(insights.router)
+app.include_router(idea.router)
 
 
 @app.get("/")

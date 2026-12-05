@@ -1,3 +1,4 @@
+# ===== FILE: app/schemas.py ===== (paste this into app/schemas.py)
 from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -37,7 +38,7 @@ class SRSOut(BaseModel):
 
     model_config = {"from_attributes": True}
 
-    
+
 class AnalysisOut(BaseModel):
     id: int
     project_id: int
@@ -45,7 +46,6 @@ class AnalysisOut(BaseModel):
     summary: str | None = None
     requirements: list[str]
     created_at: datetime
-
 
 
 class ModuleOut(BaseModel):
@@ -71,7 +71,6 @@ class ModuleUpdate(BaseModel):
     priority: str | None = None
 
 
-
 class TaskOut(BaseModel):
     id: int
     module_id: int
@@ -81,6 +80,7 @@ class TaskOut(BaseModel):
     priority: str = "Medium"
     status: str = "AI-Generated"
     depends_on: list[str] = []
+    role: str | None = None
 
 
 class TaskCreate(BaseModel):
@@ -90,6 +90,7 @@ class TaskCreate(BaseModel):
     estimate_hours: int | None = None
     priority: str = "Medium"
     depends_on: list[str] = []
+    role: str | None = None
 
 
 class TaskUpdate(BaseModel):
@@ -98,8 +99,7 @@ class TaskUpdate(BaseModel):
     estimate_hours: int | None = None
     priority: str | None = None
     depends_on: list[str] | None = None
-
-
+    role: str | None = None
 
 
 class RoadmapItemOut(BaseModel):
@@ -130,7 +130,6 @@ class RoadmapOut(BaseModel):
     items: list[RoadmapItemOut]
 
 
-
 class ChatIn(BaseModel):
     question: str
     session_id: int | None = None
@@ -140,6 +139,7 @@ class ChatOut(BaseModel):
     session_id: int
     answer: str
     sources: list[str] = []
+
 
 class MeetingIn(BaseModel):
     notes: str
@@ -175,7 +175,6 @@ class InsightEdit(BaseModel):
     dependencies: list[str] | None = None
     ambiguities: list[str] | None = None
     missing_info: list[str] | None = None
-
 
 
 class RoadmapTaskUpdate(BaseModel):

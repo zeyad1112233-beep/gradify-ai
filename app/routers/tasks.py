@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Project, ProjectModule, ProjectTask
 from app.schemas import TaskCreate, TaskOut, TaskUpdate
+from app.services.idea import normalize_roles
 from app.services.tasks import generate_tasks
 
 router = APIRouter(prefix="/api/v1/projects", tags=["AI Tasks"])
@@ -23,6 +24,7 @@ def to_out(task: ProjectTask) -> TaskOut:
         priority=task.priority or "Medium",
         status=task.status or "AI-Generated",
         depends_on=json.loads(task.depends_on or "[]"),
+        role=task.role,
     )
 
 
@@ -31,6 +33,16 @@ def get_project_or_404(project_id: int, db: Session) -> Project:
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     return project
+
+
+def project_roles(project: Project) -> list[dict]:
+    """The team's roles for this project, or the default five when none are set."""
+    raw = project.team_roles
+    try:
+        stored = json.loads(raw) if raw else None
+    except Exception:
+        stored = None
+    return normalize_roles(stored)
 
 
 def get_task_or_404(project_id: int, task_id: int, db: Session) -> ProjectTask:
@@ -84,12 +96,11 @@ def check_dependencies(db: Session, project_id: int, title: str, deps: list[str]
     graph[title] = deps
     if has_cycle(graph, title):
         raise HTTPException(status_code=400, detail="Circular dependency")
-    
 
 
 @router.post("/{project_id}/tasks/generate", response_model=list[TaskOut], status_code=201)
 def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
-    get_project_or_404(project_id, db)
+    project = get_project_or_404(project_id, db)
 
     modules = (
         db.query(ProjectModule)
@@ -100,11 +111,13 @@ def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
     if not modules:
         raise HTTPException(status_code=400, detail="Generate modules first")
 
+    roles = project_roles(project)
     items = generate_tasks(
         [
             {"id": m.id, "name": m.name, "description": m.description, "priority": m.priority}
             for m in modules
-        ]
+        ],
+        roles=roles,
     )
     if not items:
         raise HTTPException(status_code=502, detail="AI did not return tasks, try again")
@@ -135,6 +148,7 @@ def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
             priority=item["priority"],
             status="AI-Generated",
             depends_on=json.dumps(item["depends_on"]),
+            role=item.get("role_key") or None,
         )
         db.add(task)
         saved.append(task)
@@ -154,7 +168,6 @@ def list_project_tasks(project_id: int, db: Session = Depends(get_db)):
         .all()
     )
     return [to_out(t) for t in tasks]
-
 
 
 @router.post("/{project_id}/tasks", response_model=TaskOut, status_code=201)
@@ -181,6 +194,7 @@ def add_task(project_id: int, body: TaskCreate, db: Session = Depends(get_db)):
         priority=clean_priority(body.priority),
         status="Accepted",
         depends_on=json.dumps(body.depends_on),
+        role=body.role,
     )
     db.add(task)
     db.commit()
@@ -209,6 +223,8 @@ def edit_task(project_id: int, task_id: int, body: TaskUpdate, db: Session = Dep
         task.estimate_hours = body.estimate_hours
     if body.priority is not None:
         task.priority = clean_priority(body.priority)
+    if body.role is not None:
+        task.role = body.role
     if task.status == "AI-Generated":
         task.status = "Edited"
     db.commit()
@@ -241,10 +257,9 @@ def delete_task(project_id: int, task_id: int, db: Session = Depends(get_db)):
     db.commit()
 
 
-
 @router.post("/{project_id}/modules/{module_id}/tasks/regenerate", response_model=list[TaskOut], status_code=201)
 def regenerate_module_tasks(project_id: int, module_id: int, db: Session = Depends(get_db)):
-    get_project_or_404(project_id, db)
+    project = get_project_or_404(project_id, db)
     module = (
         db.query(ProjectModule)
         .filter(ProjectModule.id == module_id, ProjectModule.project_id == project_id)
@@ -253,8 +268,10 @@ def regenerate_module_tasks(project_id: int, module_id: int, db: Session = Depen
     if not module or module.status == "Rejected":
         raise HTTPException(status_code=404, detail="Module not found or rejected")
 
+    roles = project_roles(project)
     items = generate_tasks(
-        [{"id": module.id, "name": module.name, "description": module.description, "priority": module.priority}]
+        [{"id": module.id, "name": module.name, "description": module.description, "priority": module.priority}],
+        roles=roles,
     )
     items = [i for i in items if i["module_id"] == module_id]
     if not items:
@@ -296,6 +313,7 @@ def regenerate_module_tasks(project_id: int, module_id: int, db: Session = Depen
             priority=item["priority"],
             status="AI-Generated",
             depends_on=json.dumps(item["depends_on"]),
+            role=item.get("role_key") or None,
         )
         db.add(task)
         saved.append(task)

@@ -1,3 +1,4 @@
+# ===== FILE: app/models.py ===== (paste this into app/models.py)
 from datetime import datetime
 
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
@@ -17,6 +18,8 @@ class Project(Base):
     start_date = Column(DateTime, nullable=True)
     deadline = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    # team roles as a JSON list, e.g. ["UI", "Frontend", "Backend", "AI", "Testing"]
+    team_roles = Column(Text, nullable=True)
 
 
 class SRSDocument(Base):
@@ -72,6 +75,8 @@ class ProjectTask(Base):
     depends_on = Column(Text, nullable=True)
     priority = Column(Text, default="Medium")
     status = Column(Text, default="AI-Generated")
+    # which team role does this task belong to (UI / Frontend / Backend / AI / Testing ...)
+    role = Column(Text, nullable=True)
 
 
 class ProjectMeeting(Base):
@@ -128,7 +133,6 @@ class SRSChunk(Base):
     chunk_index = Column(Integer, nullable=False)
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
-
 
 
 class RoadmapOverride(Base):
