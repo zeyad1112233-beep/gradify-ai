@@ -12,11 +12,26 @@ router = APIRouter(prefix="/api/v1/projects", tags=["Meeting Summary"])
 
 
 def to_out(m: ProjectMeeting) -> MeetingOut:
+    clean = []
+    for a in json.loads(m.action_items or "[]"):
+        if isinstance(a, dict):
+            clean.append({
+                "description": str(a.get("description") or "").strip(),
+                "assignee": str(a.get("assignee") or "").strip(),
+                "deadline": str(a.get("deadline") or "").strip(),
+                "status": str(a.get("status") or "Pending"),
+            })
+        else:
+            clean.append({"description": str(a).strip(), "assignee": "", "deadline": "", "status": "Pending"})
     return MeetingOut(
         id=m.id,
+        title=m.title,
+        meeting_date=m.meeting_date,
+        participants=json.loads(m.participants or "[]"),
         summary=m.summary,
+        key_points=json.loads(m.key_points or "[]"),
         decisions=json.loads(m.decisions or "[]"),
-        action_items=json.loads(m.action_items or "[]"),
+        action_items=clean,
         created_at=m.created_at,
     )
 
@@ -32,7 +47,11 @@ def create_meeting(project_id: int, body: MeetingIn, db: Session = Depends(get_d
     result = summarize_meeting(body.notes)
     meeting = ProjectMeeting(
         project_id=project_id,
+        title=(body.title or "").strip() or None,
+        meeting_date=body.meeting_date,
+        participants=json.dumps(body.participants or []),
         notes=body.notes,
+        key_points=json.dumps(result.get("key_points", [])),
         summary=result["summary"],
         decisions=json.dumps(result["decisions"]),
         action_items=json.dumps(result["action_items"]),
@@ -149,8 +168,11 @@ def action_items_to_tasks(
         for t in db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
     }
     created, skipped = [], []
-    for text in items:
-        title = str(text).strip()[:200]
+    for item in items:
+        if isinstance(item, dict):
+            title = str(item.get("description") or "").strip()[:200]
+        else:
+            title = str(item).strip()[:200]
         if not title:
             continue
         if title.lower() in existing:
@@ -185,3 +207,81 @@ def action_items_to_tasks(
         ],
         "skipped_duplicates": skipped,
     }
+
+
+@router.patch("/{project_id}/meetings/{meeting_id}", response_model=MeetingOut)
+def update_meeting(project_id: int, meeting_id: int, body: dict, db: Session = Depends(get_db)):
+    m = (
+        db.query(ProjectMeeting)
+        .filter(ProjectMeeting.id == meeting_id, ProjectMeeting.project_id == project_id)
+        .first()
+    )
+    if not m:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if "title" in body:
+        m.title = body["title"]
+    if "summary" in body:
+        m.summary = body["summary"]
+    if "key_points" in body:
+        m.key_points = json.dumps(body["key_points"] or [])
+    if "decisions" in body:
+        m.decisions = json.dumps(body["decisions"] or [])
+    if "action_items" in body:
+        m.action_items = json.dumps(body["action_items"] or [])
+    db.commit()
+    db.refresh(m)
+    return to_out(m)
+
+
+import io
+import re
+import zipfile
+
+from fastapi import Request
+
+
+def _extract_text(filename: str, raw: bytes) -> str:
+    name = (filename or "").lower()
+    if name.endswith(".docx"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                xml = z.read("word/document.xml").decode("utf-8", "ignore")
+            return " ".join(re.findall(r"<w:t[^>]*>(.*?)</w:t>", xml, re.S))
+        except Exception:
+            return ""
+    text = raw.decode("utf-8", "ignore")
+    if name.endswith(".srt"):
+        text = re.sub(r"^\d+\s*$", "", text, flags=re.M)
+        text = re.sub(r"\d{2}:\d{2}:\d{2}[,.]\d{3} --> .*$", "", text, flags=re.M)
+    return text
+
+
+@router.post("/{project_id}/meetings/transcript", response_model=MeetingOut, status_code=201)
+async def meeting_from_transcript(project_id: int, request: Request, filename: str, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="File is empty")
+    name = filename or "transcript.txt"
+    if not name.lower().endswith((".txt", ".srt", ".docx", ".md")):
+        raise HTTPException(status_code=400, detail="Unsupported file format. Use TXT, SRT or DOCX")
+    text = _extract_text(name, raw).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Could not read text from this file")
+    result = summarize_meeting(text)
+    meeting = ProjectMeeting(
+        project_id=project_id,
+        title=name.rsplit(".", 1)[0][:200],
+        participants=json.dumps([]),
+        notes=text[:20000],
+        summary=result["summary"],
+        key_points=json.dumps(result.get("key_points", [])),
+        decisions=json.dumps(result["decisions"]),
+        action_items=json.dumps(result["action_items"]),
+    )
+    db.add(meeting)
+    db.commit()
+    db.refresh(meeting)
+    return to_out(meeting)

@@ -143,13 +143,20 @@ class ChatOut(BaseModel):
 
 class MeetingIn(BaseModel):
     notes: str
+    title: str | None = None
+    meeting_date: datetime | None = None
+    participants: list[str] = []
 
 
 class MeetingOut(BaseModel):
     id: int
+    title: str | None = None
+    meeting_date: datetime | None = None
+    participants: list[str] = []
     summary: str | None = None
+    key_points: list[str] = []
     decisions: list[str] = []
-    action_items: list[str] = []
+    action_items: list = []
     created_at: datetime
 
 

@@ -44,3 +44,10 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 @app.get("/ui", include_in_schema=False)
 def gradify_ui():
     return FileResponse("static/index.html")
+
+
+@app.middleware("http")
+async def _ai_workspace_alias(request, call_next):
+    if request.scope["path"].startswith("/api/ai-workspace/"):
+        request.scope["path"] = request.scope["path"].replace("/api/ai-workspace/", "/api/v1/", 1)
+    return await call_next(request)

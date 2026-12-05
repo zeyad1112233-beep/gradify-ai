@@ -87,6 +87,10 @@ class ProjectMeeting(Base):
     notes = Column(Text, nullable=False)
     summary = Column(Text, nullable=True)
     decisions = Column(Text, nullable=True)
+    title = Column(Text, nullable=True)
+    meeting_date = Column(DateTime, nullable=True)
+    participants = Column(Text, nullable=True)
+    key_points = Column(Text, nullable=True)
     action_items = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
