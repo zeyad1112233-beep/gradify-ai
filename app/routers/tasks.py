@@ -184,6 +184,7 @@ def add_task(project_id: int, body: TaskCreate, db: Session = Depends(get_db)):
     if not title:
         raise HTTPException(status_code=400, detail="Title is required")
     check_dependencies(db, project_id, title, body.depends_on)
+    check_hours(body.estimate_hours)
 
     task = ProjectTask(
         project_id=project_id,
@@ -220,6 +221,7 @@ def edit_task(project_id: int, task_id: int, body: TaskUpdate, db: Session = Dep
     if body.description is not None:
         task.description = body.description
     if body.estimate_hours is not None:
+        check_hours(body.estimate_hours)
         task.estimate_hours = body.estimate_hours
     if body.priority is not None:
         task.priority = clean_priority(body.priority)
@@ -331,3 +333,14 @@ def regenerate_module_tasks(project_id: int, module_id: int, db: Session = Depen
     for task in saved:
         db.refresh(task)
     return [to_out(t) for t in saved]
+
+
+def check_hours(value):
+    if value is None:
+        return
+    try:
+        hours = int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Estimate hours must be a number")
+    if hours < 1 or hours > 40:
+        raise HTTPException(status_code=400, detail="Estimate hours must be between 1 and 40")

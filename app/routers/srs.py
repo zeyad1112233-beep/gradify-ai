@@ -120,3 +120,19 @@ async def replace_srs(project_id: int, srs_id: int, file: UploadFile = File(...)
     if old_path and os.path.exists(old_path):
         os.remove(old_path)
     return doc
+
+
+@router.delete("/{project_id}/srs/{srs_id}", status_code=204)
+def delete_srs(project_id: int, srs_id: int, db: Session = Depends(get_db)):
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.id == srs_id, SRSDocument.project_id == project_id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="SRS not found")
+    path = doc.file_path
+    db.delete(doc)
+    db.commit()
+    if path and os.path.exists(path):
+        os.remove(path)
