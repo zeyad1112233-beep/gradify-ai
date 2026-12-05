@@ -15,6 +15,8 @@ from app.models import (
 from app.schemas import ChatIn, ChatOut
 from app.services.chat import answer_question
 from app.services.rag import rebuild_chunks, retrieve
+from app.models import ProjectInsight
+from app.services.codebase import build_codebase_block, check_answer_imports
 
 router = APIRouter(prefix="/api/v1/projects", tags=["AI Chat"])
 
@@ -28,6 +30,13 @@ def get_project_or_404(project_id: int, db: Session) -> Project:
 
 def build_context(db: Session, project_id: int) -> str:
     parts = []
+
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if project:
+        line = "PROJECT: " + str(project.title)
+        if project.project_type:
+            line += " | type: " + str(project.project_type)
+        parts.append(line)
 
     analysis = (
         db.query(ProjectAnalysis)
@@ -45,6 +54,21 @@ def build_context(db: Session, project_id: int) -> str:
             except Exception:
                 items = [raw]
             parts.append("REQUIREMENTS:\n" + "\n".join("- " + str(i) for i in items))
+
+    insight = (
+        db.query(ProjectInsight)
+        .filter(ProjectInsight.project_id == project_id)
+        .first()
+    )
+    if insight and insight.technologies:
+        techs = insight.technologies
+        try:
+            techs = json.loads(techs)
+        except Exception:
+            pass
+        if isinstance(techs, list):
+            techs = ", ".join(str(t) for t in techs)
+        parts.append("PROJECT STACK:\n" + str(techs))
 
     modules = (
         db.query(ProjectModule)
@@ -117,6 +141,20 @@ def chat(project_id: int, payload: ChatIn, db: Session = Depends(get_db)):
     ]
 
     context = build_context(db, project_id)
+    try:
+        from app.routers.roadmap import build_data
+        _, rm = build_data(project_id, None, None, db)
+        if rm and rm.get("total_days"):
+            context += "\n\nROADMAP (computed): total %s days, finish %s." % (rm.get("total_days"), rm.get("finish_date"))
+            items = rm.get("items") or []
+            if items:
+                context += " Schedule: " + "; ".join("%s (days %s-%s)" % (t.get("title"), t.get("start_day"), t.get("end_day")) for t in items[:12]) + "."
+    except Exception:
+        pass
+
+    code_block = build_codebase_block(payload.question)
+    if code_block:
+        context = context + "\n\n" + code_block
 
     excerpts = retrieve(db, project_id, payload.question, 5)
     if excerpts:
@@ -125,12 +163,39 @@ def chat(project_id: int, payload: ChatIn, db: Session = Depends(get_db)):
         )
         context = context + "\n\nSRS EXCERPTS:\n" + joined
 
-    answer = answer_question(payload.question, context, history)
+    guide = (
+        "HOW TO ANSWER v3:\n"
+        "- You are this project's senior engineer, pairing with its owner.\n"
+        "- Reply in the language the user asked in; keep technical terms in English.\n"
+        "- Stay on the stack above. If none is listed, use FastAPI + SQLAlchemy + SQLite + JWT and say so in one line.\n"
+        "- Never stop at 'the project data does not contain this'. The SRS gives the rules; the implementation is your job.\n"
+        "- The project already has code. For a file that already exists, print ONLY the lines to add or change and where they go. Never print a full replacement for an existing file.\n"
+        "- The PROJECT CODEBASE block above is the real code. Reuse its real file paths, class names and helpers; never invent a module, table or helper that is not there.\n"
+        "- Never redeclare engine, Base, SessionLocal, get_db, the FastAPI app, or a model that already exists. Import them.\n"
+        "- Secrets (SECRET_KEY, API keys, DB URL) come from app/config.py or os.environ, never hardcoded.\n"
+        "- Production-ready only: hash passwords with passlib bcrypt, real JWTs with python-jose carrying exp, a separate refresh token with its own exp, no mock or placeholder tokens, no chained assignments like a = b = expr.\n"
+        "- New files follow app/main.py, app/models.py, app/schemas.py, app/routers/<name>.py, app/services/<name>.py, app/database.py.\n"
+        "- The code must run exactly as printed: every import spelled right and actually used, nothing used that you did not import or define. If you call a helper from another module, print that module's code too.\n"
+        "- Before importing a class or function from a project file, check the PROJECT CODEBASE block that it is really defined there. If it is not, print the code that adds it.\n"
+        "- Honour every field of the request and every rule above. Never silently drop rememberMe, exp or the refresh token.\n"
+        "- Name the pip install line for anything missing.\n"
+        "- When the question maps to one of the TASKS or MODULES above, name it and keep to its scope.\n"
+        "- Code first, then at most three lines of explanation.\n"
+    )
+    answer = answer_question(payload.question, guide + context, history)
+    warnings = check_answer_imports(answer)
+    if warnings:
+        answer = answer + "\n\n" + warnings
 
-    sources = [
-        f"SRS {i + 1}: " + e["content"][:80].replace("\n", " ")
-        for i, e in enumerate(excerpts)
-    ]
+
+    def _label(e):
+        text = " ".join(e["content"].split())
+        cut = text.find(". ")
+        if 0 < cut < 120:
+            text = text[cut + 2:]
+        return text[:90].strip() + "..."
+
+    sources = [f"SRS {i + 1}" for i, e in enumerate(excerpts)]
 
     db.add(ChatMessage(session_id=session.id, role="user", content=payload.question))
     db.add(ChatMessage(session_id=session.id, role="assistant", content=answer))
