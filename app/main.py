@@ -51,3 +51,8 @@ async def _ai_workspace_alias(request, call_next):
     if request.scope["path"].startswith("/api/ai-workspace/"):
         request.scope["path"] = request.scope["path"].replace("/api/ai-workspace/", "/api/v1/", 1)
     return await call_next(request)
+
+
+from app.routers.ui_builder import router as _ui_router
+
+app.include_router(_ui_router)
