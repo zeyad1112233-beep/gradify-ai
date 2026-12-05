@@ -7,6 +7,7 @@ from app.database import get_db
 from app.models import Project, ProjectTask, ProjectRecommendation
 from app.schemas import RecommendationOut
 from app.services.recommend import build_facts, make_recommendations
+from app.services.recommend_actions import apply_action
 from app.services.roadmap import build_roadmap, enrich
 
 router = APIRouter(prefix="/api/v1/projects", tags=["Recommendations"])
@@ -38,7 +39,8 @@ def get_recommendations(
     ]
     data = enrich(build_roadmap(tasks))
     facts = build_facts(data, days_available)
-    return [RecommendationOut(**r) for r in make_recommendations(facts)]
+    items = [{k: v for k, v in r.items() if k != "action"} for r in make_recommendations(facts)]
+    return [RecommendationOut(**r) for r in items]
 
 
 STATUSES = {
@@ -56,6 +58,7 @@ def rec_out(r: ProjectRecommendation) -> dict:
         "reason": r.reason,
         "priority": r.priority,
         "status": r.status,
+        "action": json.loads(r.action or "{}"),
     }
 
 
@@ -65,7 +68,23 @@ def generate_saved_recommendations(
     days_available: int | None = None,
     db: Session = Depends(get_db),
 ):
-    items = get_recommendations(project_id, days_available, db)
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    rows = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    if not rows:
+        raise HTTPException(status_code=400, detail="Generate tasks first")
+    tasks = [
+        {
+            "task_id": r.id,
+            "module_id": r.module_id,
+            "title": r.title,
+            "estimate_hours": r.estimate_hours or 0,
+            "depends_on": json.loads(r.depends_on or "[]"),
+        }
+        for r in rows
+    ]
+    items = make_recommendations(build_facts(enrich(build_roadmap(tasks)), days_available))
 
     db.query(ProjectRecommendation).filter(
         ProjectRecommendation.project_id == project_id,
@@ -76,10 +95,11 @@ def generate_saved_recommendations(
     for i in items:
         rec = ProjectRecommendation(
             project_id=project_id,
-            title=i.title,
-            reason=i.reason,
-            priority=i.priority,
+            title=str(i.get("title", ""))[:150],
+            reason=str(i.get("reason", "")),
+            priority=str(i.get("priority", "Medium")),
             status="New",
+            action=json.dumps(i.get("action") or {}),
         )
         db.add(rec)
         saved.append(rec)
@@ -120,6 +140,11 @@ def decide_recommendation(
     if not rec:
         raise HTTPException(status_code=404, detail="Recommendation not found")
     rec.status = STATUSES[action]
+    applied = ""
+    if action == "accept":
+        applied = apply_action(db, rec)
     db.commit()
     db.refresh(rec)
-    return rec_out(rec)
+    out = rec_out(rec)
+    out["applied"] = applied
+    return out

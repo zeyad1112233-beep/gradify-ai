@@ -69,6 +69,7 @@ tr:hover td{background:#1a1f28}
         <button class="alt" onclick="run('modules','modules','GET')">Show modules</button>
         <button class="alt" onclick="run('tasks','tasks','GET')">Show tasks</button>
         <button onclick="openChat()">Chat</button>
+        <button class="alt" onclick="openRecs()">Recommendations</button>
       </div>
       <h3>Roadmap</h3>
       <div class="row">
@@ -206,6 +207,60 @@ function showRoadmap() {
       + '<td>' + (t.is_critical ? '<span class="crit">critical</span>' : '') + '</td></tr>';
   });
   view.innerHTML = h + '</table>';
+}
+
+async function openRecs() {
+  if (!current) return;
+  try {
+    let recs = listOf(await req(API + '/' + current + '/recommendations/saved'));
+    if (!recs.length) {
+      recs = listOf(await req(API + '/' + current + '/recommendations/generate', {method: 'POST'}));
+    }
+    showRecs(recs, '');
+  } catch (e) { showError(e); }
+}
+
+async function regenRecs() {
+  if (!current) return;
+  try {
+    const recs = listOf(await req(API + '/' + current + '/recommendations/generate', {method: 'POST'}));
+    showRecs(recs, '');
+  } catch (e) { showError(e); }
+}
+
+async function decideRec(id, action) {
+  try {
+    const r = await req(API + '/' + current + '/recommendations/' + id + '/' + action, {method: 'POST'});
+    const recs = listOf(await req(API + '/' + current + '/recommendations/saved'));
+    showRecs(recs, (r && r.applied) ? r.applied : '');
+  } catch (e) { showError(e); }
+}
+
+function showRecs(recs, note) {
+  let h = '<h3>Recommendations</h3>'
+    + '<div class="row" style="margin:0 0 10px"><button class="mini" onclick="regenRecs()">Generate new</button></div>';
+  if (note) h += '<p class="crit">' + esc(note) + '</p>';
+  if (!recs.length) h += '<div class="muted">No recommendations yet. Click Generate new.</div>';
+  recs.forEach(r => {
+    const act = r.action || {};
+    h += '<div class="card" style="margin:0 0 10px">'
+      + '<div class="row" style="justify-content:space-between;align-items:center">'
+      + '<strong>' + esc(r.title) + '</strong>'
+      + '<span class="muted">' + esc(r.priority || 'Medium') + ' \u00b7 ' + esc(r.status) + '</span></div>'
+      + '<p class="muted" style="font-size:12.5px;margin:6px 0">' + esc(r.reason) + '</p>';
+    if (act.type && act.type !== 'none') {
+      h += '<div class="muted" style="font-size:11.5px">action: ' + esc(act.type)
+        + ' \u2192 ' + esc(act.task || '') + ' = ' + esc(act.value == null ? '' : act.value) + '</div>';
+    }
+    if (r.status === 'New') {
+      h += '<div class="row" style="margin-top:8px">'
+        + '<button class="mini" onclick="decideRec(' + r.id + ',\'accept\')">Accept</button>'
+        + '<button class="mini" onclick="decideRec(' + r.id + ',\'reject\')">Reject</button>'
+        + '<button class="mini" onclick="decideRec(' + r.id + ',\'review\')">Mark reviewed</button></div>';
+    }
+    h += '</div>';
+  });
+  view.innerHTML = h;
 }
 
 async function openChat() {

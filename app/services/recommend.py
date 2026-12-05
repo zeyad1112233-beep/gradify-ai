@@ -45,7 +45,13 @@ def make_recommendations(facts: str) -> list[dict]:
         "- priority is High only for critical path tasks or when the plan is "
         "longer than the available days. Otherwise Medium or Low.\n"
         'Return ONLY a valid JSON list. Each item has "title" (max 8 words), '
-        '"reason" (1 to 2 sentences) and "priority" (High, Medium or Low).\n\n'
+        '"reason" (1 to 2 sentences), "priority" (High, Medium or Low) and '
+        '"action" (an object that changes the project data, or {"type": "none"}).\n'
+        'action.type is one of: "set_priority" (value High/Medium/Low), '
+        '"set_hours" (value is an integer number of hours), "add_dependency" '
+        '(value is another task title from the facts), or "none".\n'
+        'action.task must be a task title copied exactly from the facts. '
+        'Use "none" when the advice cannot be expressed as one of those changes.\n\n'
         "Project facts:\n" + facts
     )
     try:
@@ -60,6 +66,7 @@ def make_recommendations(facts: str) -> list[dict]:
                     "title": str(i["title"])[:150],
                     "reason": str(i.get("reason", "")),
                     "priority": priority,
+                    "action": i.get("action") if isinstance(i.get("action"), dict) else {"type": "none"},
                 }
             )
         return results[:6]

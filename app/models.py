@@ -155,4 +155,5 @@ class ProjectRecommendation(Base):
     reason = Column(Text, default="")
     priority = Column(Text, default="Medium")
     status = Column(Text, default="New")
+    action = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
