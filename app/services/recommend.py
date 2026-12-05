@@ -44,7 +44,7 @@ def make_recommendations(facts: str) -> list[dict]:
         "- Do not give generic advice like 'communicate more' or 'monitor progress'.\n"
         "- priority is High only for critical path tasks or when the plan is "
         "longer than the available days. Otherwise Medium or Low.\n"
-        'Return ONLY a valid JSON list. Each item has "title" (max 8 words), '
+        'Return ONLY a valid JSON list. Each item has "title" (max 8 words), "type" (one of Planning, Schedule, Workload, Requirement), '
         '"reason" (1 to 2 sentences), "priority" (High, Medium or Low) and '
         '"action" (an object that changes the project data, or {"type": "none"}).\n'
         'action.type is one of: "set_priority" (value High/Medium/Low), '
@@ -61,9 +61,13 @@ def make_recommendations(facts: str) -> list[dict]:
             priority = str(i.get("priority", "Medium")).capitalize()
             if priority not in ("High", "Medium", "Low"):
                 priority = "Medium"
+            rtype = str(i.get("type", "Planning")).capitalize()
+            if rtype not in ("Planning", "Schedule", "Workload", "Requirement"):
+                rtype = "Planning"
             results.append(
                 {
                     "title": str(i["title"])[:150],
+                    "type": rtype,
                     "reason": str(i.get("reason", "")),
                     "priority": priority,
                     "action": i.get("action") if isinstance(i.get("action"), dict) else {"type": "none"},

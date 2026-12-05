@@ -36,17 +36,19 @@ def build_roadmap(tasks: list[dict]) -> list[dict]:
 def enrich(items: list[dict], start_date=None) -> dict:
     by_title = {i["title"]: i for i in items}
     last = max(items, key=lambda i: i["end_day"])
-    critical = set()
-    cur = last
-    while cur:
-        critical.add(cur["title"])
-        nxt = None
-        for d in cur["depends_on"]:
-            dep = by_title.get(d)
-            if dep and dep["end_day"] == cur["start_day"] - 1:
-                nxt = dep
-                break
-        cur = nxt
+    project_end = last["end_day"]
+    dependents = {i["title"]: [] for i in items}
+    for i in items:
+        for d in i["depends_on"]:
+            if d in dependents:
+                dependents[d].append(i)
+    ls = {}
+    for i in sorted(items, key=lambda x: -x["end_day"]):
+        kids = [k for k in dependents[i["title"]] if k["title"] in ls]
+        latest = min([ls[k["title"]] - 1 for k in kids]) if kids else project_end
+        dur = i["end_day"] - i["start_day"] + 1
+        ls[i["title"]] = latest - dur + 1
+    critical = {i["title"] for i in items if ls[i["title"]] <= i["start_day"]}
 
     def to_date(day):
         return start_date + timedelta(days=day - 1) if start_date else None

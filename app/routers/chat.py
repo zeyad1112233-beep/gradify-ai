@@ -146,6 +146,9 @@ def chat(project_id: int, payload: ChatIn, db: Session = Depends(get_db)):
         _, rm = build_data(project_id, None, None, db)
         if rm and rm.get("total_days"):
             context += "\n\nROADMAP (computed): total %s days, finish %s." % (rm.get("total_days"), rm.get("finish_date"))
+            crit = [t.get("title") for t in (rm.get("items") or []) if t.get("is_critical")]
+            if crit:
+                context += " Critical path tasks: " + "; ".join(crit) + "."
             items = rm.get("items") or []
             if items:
                 context += " Schedule: " + "; ".join("%s (days %s-%s)" % (t.get("title"), t.get("start_day"), t.get("end_day")) for t in items[:12]) + "."
@@ -272,3 +275,31 @@ def chat_suggestions(project_id: int, db: Session = Depends(get_db)):
     for m in modules[:3]:
         suggestions.append("Explain the " + m.name + " module and its tasks")
     return {"suggestions": suggestions}
+
+@router.post("/{project_id}/chat/regenerate", response_model=ChatOut)
+def regenerate(project_id: int, payload: dict, db: Session = Depends(get_db)):
+    session_id = payload.get("session_id")
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    msgs = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.id.desc())
+        .all()
+    )
+    if not msgs:
+        raise HTTPException(status_code=400, detail="Nothing to regenerate")
+    last_user = None
+    for m in msgs:
+        if m.role == "user":
+            last_user = m
+            break
+    if not last_user:
+        raise HTTPException(status_code=400, detail="No user message found")
+    question = last_user.content
+    db.query(ChatMessage).filter(
+        ChatMessage.session_id == session_id,
+        ChatMessage.id >= last_user.id,
+    ).delete(synchronize_session=False)
+    db.commit()
+    return chat(project_id, ChatIn(question=question, session_id=session_id), db)

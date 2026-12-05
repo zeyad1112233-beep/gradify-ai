@@ -39,7 +39,7 @@ def get_recommendations(
     ]
     data = enrich(build_roadmap(tasks))
     facts = build_facts(data, days_available)
-    items = [{k: v for k, v in r.items() if k != "action"} for r in make_recommendations(facts)]
+    items = [{k: v for k, v in r.items() if k not in ("action", "type")} for r in make_recommendations(facts)]
     return [RecommendationOut(**r) for r in items]
 
 
@@ -58,6 +58,8 @@ def rec_out(r: ProjectRecommendation) -> dict:
         "reason": r.reason,
         "priority": r.priority,
         "status": r.status,
+        "type": r.type or "Planning",
+        "task_id": r.task_id,
         "action": json.loads(r.action or "{}"),
     }
 
@@ -91,15 +93,20 @@ def generate_saved_recommendations(
         ProjectRecommendation.status == "New",
     ).delete(synchronize_session=False)
 
+    title_to_id = {r.title.strip().lower(): r.id for r in rows}
     saved = []
     for i in items:
+        act = i.get("action") or {}
+        tname = str(act.get("task") or "").strip().lower()
         rec = ProjectRecommendation(
             project_id=project_id,
             title=str(i.get("title", ""))[:150],
+            type=str(i.get("type") or "Planning"),
+            task_id=title_to_id.get(tname),
             reason=str(i.get("reason", "")),
             priority=str(i.get("priority", "Medium")),
             status="New",
-            action=json.dumps(i.get("action") or {}),
+            action=json.dumps(act),
         )
         db.add(rec)
         saved.append(rec)
