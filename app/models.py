@@ -157,3 +157,25 @@ class ProjectRecommendation(Base):
     status = Column(Text, default="New")
     action = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Roadmap(Base):
+    __tablename__ = "roadmaps"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    start_date = Column(DateTime, nullable=True)
+    end_date = Column(DateTime, nullable=True)
+    estimated_duration = Column(Integer, nullable=True)
+    status = Column(String(30), default="Draft")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class RoadmapMilestone(Base):
+    __tablename__ = "roadmap_milestones"
+
+    id = Column(Integer, primary_key=True, index=True)
+    roadmap_id = Column(Integer, ForeignKey("roadmaps.id"), nullable=False)
+    name = Column(Text, nullable=False)
+    due_date = Column(DateTime, nullable=True)
+    status = Column(String(30), default="Pending")

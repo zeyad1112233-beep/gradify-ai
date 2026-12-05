@@ -32,7 +32,8 @@ def build_data(project_id: int, start_date, deadline, db: Session):
         }
         for r in rows
     ]
-    data = enrich(build_roadmap(tasks), start_date)
+    roles = {t.id: (t.role or "Unassigned") for t in rows}
+    data = enrich(level_by_role(build_roadmap(tasks), roles), start_date)
 
     warning = None
     if deadline and data["finish_date"] and data["finish_date"] > deadline:
@@ -143,3 +144,116 @@ def export_roadmap(
             "Content-Disposition": f'attachment; filename="roadmap_project_{project_id}.pdf"'
         },
     )
+
+from datetime import datetime as _dt
+from app.models import ProjectModule as _PM, Roadmap as _RM, RoadmapMilestone as _MS
+from app.services.roadmap_plan import detect_conflicts, build_milestones, level_by_role
+
+
+def _generate_plan(project_id: int, start, dl, db):
+    project, data = build_data(project_id, start, dl, db)
+    roles = {t.id: t.role for t in db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()}
+    names = {m.id: m.name for m in db.query(_PM).filter(_PM.project_id == project_id).all()}
+    conflicts = detect_conflicts(data["items"], roles, dl, start)
+    milestones = build_milestones(data["items"], names, start)
+    return project, data, conflicts, milestones
+
+
+@router.post("/{project_id}/roadmap/generate")
+def generate_roadmap(
+    project_id: int,
+    start_date: date | None = None,
+    deadline: date | None = None,
+    db: Session = Depends(get_db),
+):
+    project, data = build_data(project_id, start_date, deadline, db)
+    start = start_date or (project.start_date.date() if project.start_date else date.today())
+    dl = deadline or (project.deadline.date() if project.deadline else None)
+    project, data, conflicts, milestones = _generate_plan(project_id, start, dl, db)
+    rm = _RM(
+        project_id=project_id,
+        start_date=_dt.combine(start, _dt.min.time()),
+        end_date=_dt.combine(data["finish_date"], _dt.min.time()) if data["finish_date"] else None,
+        estimated_duration=data["total_days"],
+        status="Generated",
+    )
+    db.add(rm)
+    db.commit()
+    db.refresh(rm)
+    saved = []
+    for m in milestones:
+        row = _MS(roadmap_id=rm.id, name=m["name"], due_date=_dt.combine(m["due_date"], _dt.min.time()) if m["due_date"] else None, status="Pending")
+        db.add(row)
+        saved.append(row)
+    db.commit()
+    for row in saved:
+        db.refresh(row)
+    return {
+        "roadmap_id": rm.id,
+        "start_date": rm.start_date,
+        "end_date": rm.end_date,
+        "total_days": data["total_days"],
+        "critical_path": [i["task_id"] for i in data["items"] if i.get("is_critical")],
+        "schedule": data["items"],
+        "milestones": [{"id": r.id, "name": r.name, "due_date": r.due_date, "status": r.status} for r in saved],
+        "conflicts": conflicts,
+    }
+
+
+@router.get("/{project_id}/roadmap/saved")
+def get_saved_roadmap(project_id: int, db: Session = Depends(get_db)):
+    rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
+    if not rm:
+        raise HTTPException(status_code=404, detail="No roadmap generated yet")
+    rows = db.query(_MS).filter(_MS.roadmap_id == rm.id).order_by(_MS.due_date).all()
+    return {
+        "roadmap_id": rm.id,
+        "start_date": rm.start_date,
+        "end_date": rm.end_date,
+        "estimated_duration": rm.estimated_duration,
+        "status": rm.status,
+        "milestones": [{"id": r.id, "name": r.name, "due_date": r.due_date, "status": r.status} for r in rows],
+    }
+
+
+def _add_ms(project_id, payload, db):
+    rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
+    if not rm:
+        raise HTTPException(status_code=400, detail="Generate a roadmap first")
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Milestone name is required")
+    due = payload.get("due_date")
+    row = _MS(roadmap_id=rm.id, name=name, due_date=_dt.fromisoformat(due) if due else None, status=payload.get("status") or "Pending")
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "name": row.name, "due_date": row.due_date, "status": row.status}
+
+
+@router.post("/{project_id}/roadmap/milestones", status_code=201)
+def add_milestone(project_id: int, payload: dict, db: Session = Depends(get_db)):
+    return _add_ms(project_id, payload, db)
+
+
+@router.patch("/{project_id}/roadmap/milestones/{milestone_id}")
+def update_milestone(project_id: int, milestone_id: int, payload: dict, db: Session = Depends(get_db)):
+    row = db.query(_MS).filter(_MS.id == milestone_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Milestone not found")
+    if payload.get("name"):
+        row.name = payload["name"]
+    if payload.get("due_date"):
+        row.due_date = _dt.fromisoformat(payload["due_date"])
+    if payload.get("status"):
+        row.status = payload["status"]
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "name": row.name, "due_date": row.due_date, "status": row.status}
+
+
+@router.delete("/{project_id}/roadmap/milestones/{milestone_id}")
+def delete_milestone(project_id: int, milestone_id: int, db: Session = Depends(get_db)):
+    n = db.query(_MS).filter(_MS.id == milestone_id).delete()
+    db.commit()
+    return {"deleted": bool(n)}
