@@ -4,7 +4,6 @@ from datetime import datetime
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 from app.database import Base
 
-
 class Project(Base):
     __tablename__ = "projects"
 
@@ -185,3 +184,55 @@ class RoadmapMilestone(Base):
     name = Column(Text, nullable=False)
     due_date = Column(DateTime, nullable=True)
     status = Column(String(30), default="Pending")
+
+
+class ReadmeConfig(Base):
+    __tablename__ = "readme_configs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    title = Column(Text, nullable=False)
+    content = Column(Text, nullable=True)
+    tech_stack = Column(Text, nullable=True)
+    sections = Column(Text, nullable=True)
+    synced_to_git = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SRSIssue(Base):
+    __tablename__ = "srs_issues"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    srs_id = Column(Integer, nullable=True)
+    rule = Column(Text, nullable=True)
+    target = Column(Text, nullable=True)
+    suggestion = Column(Text, nullable=True)
+    severity = Column(Text, default="MEDIUM")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AcademicReport(Base):
+    __tablename__ = "academic_reports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    title = Column(Text, nullable=False)
+    report_type = Column(Text, default="WEEKLY")
+    content_json = Column(Text, nullable=True)
+    created_by = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectDiagram(Base):
+    __tablename__ = "project_diagrams"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    diagram_type = Column(Text, nullable=False)
+    feature_scope = Column(Text, nullable=True)
+    mermaid_code = Column(Text, nullable=True)
+    explanation = Column(Text, nullable=True)
+    priority = Column(Text, default="MEDIUM")
+    image_svg_path = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

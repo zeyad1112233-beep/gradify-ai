@@ -2,8 +2,9 @@ from fastapi import FastAPI
 
 from app import models
 from app.database import Base, engine
-from app.routers import projects, srs, analyzer, modules, tasks, roadmap, chat, meetings, recommendations, insights, idea
+from app.routers import documentation, projects, srs, analyzer, modules, tasks, roadmap, chat, meetings, recommendations, insights, idea
 from fastapi.middleware.cors import CORSMiddleware
+
 
 Base.metadata.create_all(bind=engine)
 
@@ -56,3 +57,4 @@ async def _ai_workspace_alias(request, call_next):
 from app.routers.ui_builder import router as _ui_router
 
 app.include_router(_ui_router)
+app.include_router(documentation.router)

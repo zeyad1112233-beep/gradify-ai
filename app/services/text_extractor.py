@@ -1,7 +1,6 @@
 from docx import Document
 from pypdf import PdfReader
 
-
 def extract_text(path: str, ext: str) -> str:
     if ext == ".pdf":
         reader = PdfReader(path)

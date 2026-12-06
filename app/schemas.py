@@ -192,3 +192,39 @@ class RoadmapTaskUpdate(BaseModel):
 class AnalysisUpdate(BaseModel):
     summary: str | None = None
     requirements: list[str] | None = None
+
+
+class ReadmeRequest(BaseModel):
+    projectId: int
+    projectTitle: str = ""
+    description: str = ""
+    repositoryUrl: str | None = None
+    licenseType: str | None = None
+    techStack: list[str] = []
+    sections: list[str] = []
+    aiPrompt: str | None = None
+
+
+class SrsAnalyzeRequest(BaseModel):
+    projectId: int
+    srsId: int | None = None
+    rawText: str | None = None
+
+
+class ReportCompileRequest(BaseModel):
+    projectId: int
+    reportType: str = "WEEKLY"
+    title: str | None = None
+    startDate: str | None = None
+    endDate: str | None = None
+    includeGit: bool = False
+    includeTasks: bool = True
+    includeMeetings: bool = True
+    includeFeedback: bool = False
+    notes: str | None = None
+
+
+class DiagramSuggestRequest(BaseModel):
+    projectId: int
+    diagramType: str = "AUTO"
+    featureScope: str | None = None
