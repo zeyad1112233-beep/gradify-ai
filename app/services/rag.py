@@ -1,3 +1,4 @@
+import json
 import re
 
 from sqlalchemy.orm import Session
@@ -32,6 +33,9 @@ def retrieve(db: Session, project_id: int, question: str, k: int = 5) -> list[di
     chunks = db.query(SRSChunk).filter(SRSChunk.project_id == project_id).all()
     if not chunks:
         return []
+    vector_hits = _vector_retrieve(chunks, question, k)
+    if vector_hits:
+        return vector_hits
     q = set(tokens(question))
     if not q:
         return []
@@ -72,12 +76,56 @@ def get_srs_text(db: Session, project_id: int) -> str:
     return ""
 
 
+def _vector_retrieve(chunks, question: str, k: int) -> list[dict]:
+    # Rank stored chunk vectors against the question (SRS 6-FR-02).
+    from app.services.embeddings import cosine, embed_texts
+
+    with_vector = [c for c in chunks if getattr(c, "vector", None)]
+    if not with_vector:
+        return []
+    try:
+        qv = embed_texts([question])[0]
+    except Exception as e:
+        print("EMBEDDING THE QUESTION FAILED, using keywords:", repr(e))
+        return []
+    scored = []
+    for c in with_vector:
+        try:
+            vec = json.loads(c.vector)
+        except Exception:
+            continue
+        score = cosine(qv, vec)
+        if score > 0.15:
+            scored.append((score, c))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [
+        {"id": c.id, "chunk_index": c.chunk_index, "content": c.content, "score": round(s, 3)}
+        for s, c in scored[:k]
+    ]
+
+
 def rebuild_chunks(db: Session, project_id: int) -> int:
     text = get_srs_text(db, project_id)
     if not text:
         return 0
     db.query(SRSChunk).filter(SRSChunk.project_id == project_id).delete()
+    rows = []
     for i, chunk in enumerate(build_chunks(text)):
-        db.add(SRSChunk(project_id=project_id, chunk_index=i, content=chunk))
+        row = SRSChunk(project_id=project_id, chunk_index=i, content=chunk)
+        db.add(row)
+        rows.append(row)
     db.commit()
+    if rows:
+        try:
+            from app.services.embeddings import embed_texts
+
+            vectors = embed_texts([r.content for r in rows])
+            for row, vec in zip(rows, vectors):
+                row.vector = json.dumps(vec)
+            db.commit()
+            print("EMBEDDINGS STORED:", len(vectors))
+        except Exception as e:
+            print("EMBEDDINGS FAILED, keyword search stays:", repr(e))
     return db.query(SRSChunk).filter(SRSChunk.project_id == project_id).count()

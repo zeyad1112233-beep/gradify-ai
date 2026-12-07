@@ -140,6 +140,7 @@ class SRSChunk(Base):
     chunk_index = Column(Integer, nullable=False)
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+    vector = Column(Text, nullable=True)  # 6-FR-02 embedding JSON
 
 
 class RoadmapOverride(Base):
