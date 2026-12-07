@@ -187,7 +187,7 @@ def action_items_to_tasks(
             estimate_hours=_estimate_hours(title),
             depends_on="[]",
             priority="Medium",
-            status="AI-Generated",
+            status="Accepted",
         )
         db.add(t)
         created.append(t)

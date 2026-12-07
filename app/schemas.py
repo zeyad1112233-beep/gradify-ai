@@ -131,7 +131,7 @@ class RoadmapOut(BaseModel):
 
 
 class ChatIn(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=4000)
     session_id: int | None = None
 
 

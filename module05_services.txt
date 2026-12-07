@@ -1,0 +1,1448 @@
+from app.services.llm import ask_llm_json
+
+PRIORITIES = {"high": "High", "medium": "Medium", "low": "Low"}
+
+EXAMPLE = (
+    '[{"name": "Module name", "description": "One sentence.", '
+    '"priority": "High", "requirement_ids": [1, 2], '
+    '"depends_on": [], "reasoning": "One sentence why."}]'
+)
+
+
+def generate_modules(requirements: list[str]) -> list[dict]:
+    numbered = "\n".join(f"{i}. {r}" for i, r in enumerate(requirements, start=1))
+    prompt = (
+        "You are a senior software architect. Convert the requirements below "
+        "into 8 to 12 focused project modules, one per major capability "
+        "a user can perform or the system must provide.\n"
+        "- A module must cover at most 8 requirements. Split bigger groups.\n"
+        "Rules:\n"
+        "- Module names must be 2 to 4 words, in Title Case, descriptive and unique "
+        "(for example: SRS Upload and Validation).\n"
+        "- priority is exactly one of: High, Medium, Low.\n"
+        "- requirement_ids lists the requirement numbers each module covers. "
+        "Every requirement must belong to at least one module.\n"
+        "- depends_on lists names of other modules only when there is a real "
+        "architectural constraint, otherwise an empty list. No circular dependencies.\n"
+        "- reasoning is one short sentence explaining the grouping.\n"
+        "- Use only the requirements given. Do not invent features.\n"
+        "- Never turn a non-functional requirement into a module. Performance, reliability, security, usability, scalability, availability, maintainability, compatibility, accessibility, portability, offline behaviour, response time and data integrity are quality constraints on every module, not capabilities. Attach them to the module they constrain instead.\n"
+        "- Every module must be something a user or the code can DO. If a name reads like a quality goal (for example Performance Optimization), it is not a module.\n"
+        "Return ONLY a valid JSON list in exactly this format:\n"
+        + EXAMPLE
+        + "\n\nRequirements:\n"
+        + numbered
+    )
+    try:
+        items = ask_llm_json(prompt)
+
+        modules = []
+        seen = set()
+        for item in items:
+            name = str(item["name"]).strip()[:100]
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            ids = [
+                int(i) for i in item.get("requirement_ids", [])
+                if 1 <= int(i) <= len(requirements)
+            ]
+            modules.append(
+                {
+                    "name": name,
+                    "description": str(item.get("description", "")),
+                    "priority": PRIORITIES.get(
+                        str(item.get("priority", "")).lower(), "Medium"
+                    ),
+                    "requirements": [requirements[i - 1] for i in ids],
+                    "depends_on": [str(d) for d in item.get("depends_on", [])],
+                    "reasoning": str(item.get("reasoning", "")),
+                }
+            )
+
+        names = {m["name"] for m in modules}
+        for m in modules:
+            m["depends_on"] = [d for d in m["depends_on"] if d in names and d != m["name"]]
+        return modules[:12]
+    except Exception as e:
+        print("LLM ERROR:", repr(e))
+        return []
+"""Task generation.
+
+v2 changes vs v1:
+- no hardcoded "web app with FastAPI backend and frontend". The stack now comes
+  from the project's own SRS (optional `stack` argument). Without it the model
+  must infer the stack from the modules.
+- explicit rule: if the system has no server, do not create API / endpoint /
+  database tasks. This is what forced a backend onto an offline-only app.
+- explicit rule: do not add features the module does not describe.
+- optional `roles`: when given, every task gets a role_key from that list.
+"""
+
+from app.services.llm import ask_llm_json
+
+PRIORITIES = {"high": "High", "medium": "Medium", "low": "Low"}
+
+
+def generate_tasks(modules: list[dict], stack: str = "", roles: list[dict] | None = None) -> list[dict]:
+    lines = []
+    for m in modules:
+        line = f"Module {m['id']}: {m['name']} (priority {m.get('priority')}) - {m['description']}"
+        reqs = m.get("requirements") or []
+        if reqs:
+            line += "\n  Requirements: " + " | ".join(str(r)[:150] for r in reqs[:8])
+        lines.append(line)
+    listing = "\n".join(lines)
+
+    stack_line = (
+        "The project uses this stack (from its own SRS): " + stack.strip() + "\n"
+        if stack and stack.strip()
+        else ""
+    )
+
+    role_rule = ""
+    if roles:
+        names = ", ".join(f"{r['key']} ({r['name']})" for r in roles)
+        role_rule = (
+            "- Every task gets a role_key, exactly one of: " + names + ". "
+            "Choose the role that actually does the work: screens and visual design -> the UI role, "
+            "client code -> frontend, server code -> backend, models and prompts -> the AI role, "
+            "tests and verification -> the testing role. Never leave role_key empty.\n"
+        )
+
+    prompt = (
+        "You are a senior software project planner. For EACH module below, create 3 to 6 "
+        "concrete development tasks.\n"
+        + stack_line
+        + "Rules:\n"
+        "- Every module must get at least 3 tasks. Never skip a module.\n"
+        "- Each task is one deliverable a developer can finish and test. Start titles with a verb. "
+        "No vague tasks like 'Testing' or 'Documentation'.\n"
+        "- Task titles must be unique across ALL modules (add the module topic if needed).\n"
+        "- description is one sentence: what is built and how it is checked.\n"
+        "- estimate_hours is an integer from 4 to 24 (a task above 24 hours must be split).\n"
+        "- priority: High only for tasks other tasks depend on, otherwise Medium or Low.\n"
+        "- depends_on lists EXACT titles of tasks that must finish first. Mostly inside the same "
+        "module, and across modules only when it is a real need. A task must never depend on "
+        "itself and there must be no cycles.\n"
+        "- IMPORTANT: build only what the modules describe. Do not add features the module does "
+        "not mention (no search bar, no counters, no dashboards unless they are described).\n"
+        "- IMPORTANT: match the architecture the modules describe. If the system has no server, "
+        "create NO endpoint, API, database or network tasks. If it has no UI, create no screen "
+        "tasks. Never assume a backend exists.\n"
+        + role_rule
+        + 'Return ONLY a valid JSON list. Each item has: "module_id" (integer), "title", '
+        '"description", "estimate_hours", "priority", "depends_on"'
+        + (', "role_key"' if roles else "")
+        + ".\n\n"
+        + listing
+    )
+
+    try:
+        valid_ids = {m["id"] for m in modules}
+        valid_roles = {r["key"] for r in roles} if roles else set()
+        tasks = []
+        seen = set()
+        for i in ask_llm_json(prompt):
+            if int(i["module_id"]) not in valid_ids:
+                continue
+            title = str(i["title"]).strip()[:150]
+            if not title or title.lower() in seen:
+                continue
+            seen.add(title.lower())
+            hours = int(i.get("estimate_hours", 8) or 8)
+            item = {
+                "module_id": int(i["module_id"]),
+                "title": title,
+                "description": str(i.get("description", "")),
+                "estimate_hours": max(4, min(hours, 40)),
+                "priority": PRIORITIES.get(str(i.get("priority", "")).lower(), "Medium"),
+                "depends_on": [str(d).strip() for d in i.get("depends_on", [])],
+            }
+            if roles:
+                key = str(i.get("role_key", "")).strip().lower()
+                item["role_key"] = key if key in valid_roles else ""
+            tasks.append(item)
+
+        titles = {t["title"] for t in tasks}
+        for t in tasks:
+            t["depends_on"] = [d for d in t["depends_on"] if d in titles and d != t["title"]]
+        return tasks[:80]
+    except Exception as e:
+        print("LLM ERROR:", repr(e))
+        return []
+from app.services.llm import ask_llm
+
+
+def answer_question(question: str, context: str, history: list[dict] | None = None) -> str:
+    history = history or []
+    convo = ""
+    for m in history[-8:]:
+        role = "User" if m["role"] == "user" else "Assistant"
+        convo += role + ": " + m["content"] + "\n"
+
+    prompt = (
+        "You are Gradify AI, the project assistant of a graduation project management platform.\n"
+        "You answer questions about ONE project using ONLY the project data and SRS excerpts below.\n\n"
+        "PROJECT DATA:\n" + context + "\n\n"
+        "CONVERSATION SO FAR:\n" + (convo or "(new conversation)") + "\n\n"
+        "RULES:\n"
+        "1. Answer in the language of the question. Arabic question, Arabic answer. English question, English answer.\n"
+        "2. Use ONLY the project data and the SRS excerpts. If the answer is not there, say clearly that the data does not contain it and say what should be added.\n"
+        "3. When an answer comes from an SRS excerpt, cite it at the end of the sentence like (SRS 2).\n"
+        "4. Be specific: mention module names, task titles, priorities and numbers when relevant.\n"
+        "5. Be concise and structured: short paragraphs or a numbered list. No filler and do not repeat the question.\n"
+        "6. Never invent requirements, tasks or dates.\n"
+        "7. If the question is unrelated to the project, say politely that you only answer project questions.\n\n"
+        "QUESTION: " + question
+    )
+    return ask_llm(prompt)
+
+import re
+
+from sqlalchemy.orm import Session
+
+from app.models import SRSChunk, SRSDocument
+
+
+STOP = {
+    "the", "and", "for", "with", "that", "this", "from", "shall", "system",
+    "are", "was", "were", "has", "have", "will", "can", "into", "each",
+    "في", "من", "على", "عن", "اللي", "ايه", "إيه", "هو", "هي", "ده", "دي",
+    "ازاي", "إزاي", "كام", "هل", "ولا",
+}
+
+
+def build_chunks(text: str, size: int = 1200, overlap: int = 200) -> list[str]:
+    text = re.sub(r"[ \t]+", " ", text)
+    chunks = []
+    start = 0
+    while start < len(text):
+        chunks.append(text[start:start + size].strip())
+        start += size - overlap
+    return [c for c in chunks if len(c) > 100]
+
+
+def tokens(text: str) -> list[str]:
+    words = re.findall(r"[\w\u0600-\u06FF]+", text.lower())
+    return [w for w in words if len(w) > 2 and w not in STOP]
+
+
+def retrieve(db: Session, project_id: int, question: str, k: int = 5) -> list[dict]:
+    chunks = db.query(SRSChunk).filter(SRSChunk.project_id == project_id).all()
+    if not chunks:
+        return []
+    q = set(tokens(question))
+    if not q:
+        return []
+    scored = []
+    for c in chunks:
+        words = tokens(c.content)
+        if not words:
+            continue
+        hit = sum(1 for w in words if w in q)
+        if hit:
+            scored.append((hit / (len(words) ** 0.5), c))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [
+        {"id": c.id, "chunk_index": c.chunk_index, "content": c.content}
+        for _, c in scored[:k]
+    ]
+
+
+# ---------------------------------------------------------------------------
+# BACKEND - not part of the AI discussion
+# (database access only - the retrieval maths is above)
+# ---------------------------------------------------------------------------
+
+
+def get_srs_text(db: Session, project_id: int) -> str:
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.project_id == project_id)
+        .order_by(SRSDocument.id.desc())
+        .first()
+    )
+    if not doc:
+        return ""
+    for name in ("text", "content", "extracted_text", "srs_text", "raw_text"):
+        value = getattr(doc, name, None)
+        if value:
+            return str(value)
+    return ""
+
+
+def rebuild_chunks(db: Session, project_id: int) -> int:
+    text = get_srs_text(db, project_id)
+    if not text:
+        return 0
+    db.query(SRSChunk).filter(SRSChunk.project_id == project_id).delete()
+    for i, chunk in enumerate(build_chunks(text)):
+        db.add(SRSChunk(project_id=project_id, chunk_index=i, content=chunk))
+    db.commit()
+    return db.query(SRSChunk).filter(SRSChunk.project_id == project_id).count()
+from app.services.llm import ask_llm_json
+
+
+def _clean_items(raw):
+    out = []
+    for a in raw or []:
+        if isinstance(a, dict):
+            item = {
+                "description": str(a.get("description") or a.get("task") or "").strip(),
+                "assignee": str(a.get("assignee") or a.get("owner") or "").strip(),
+                "deadline": str(a.get("deadline") or a.get("due") or "").strip(),
+                "status": "Pending",
+            }
+        else:
+            item = {"description": str(a).strip(), "assignee": "", "deadline": "", "status": "Pending"}
+        if item["description"]:
+            out.append(item)
+    return out[:30]
+
+
+def summarize_meeting(notes: str) -> dict:
+    prompt = (
+        "You are a project assistant. Read these meeting notes. Return ONLY valid JSON with four keys: "
+        '"summary" (2 to 4 sentences), '
+        '"key_points" (a list of the main discussion points, short strings), '
+        '"decisions" (a list of decisions that were made), and '
+        '"action_items" (a list of objects, each with "description", "assignee" and "deadline"; '
+        'use an empty string when the owner or the date is not mentioned). '
+        "Use only what is written in the notes. Never invent decisions or facts. "
+        "If the notes are in Arabic, write the answer in simple Arabic and keep technical terms in English.\n\n"
+        + notes[:15000]
+    )
+    try:
+        data = ask_llm_json(prompt)
+        return {
+            "summary": str(data.get("summary", ""))[:1500],
+            "key_points": [str(k) for k in data.get("key_points", [])][:20],
+            "decisions": [str(d) for d in data.get("decisions", [])][:20],
+            "action_items": _clean_items(data.get("action_items", [])),
+        }
+    except Exception as e:
+        print("LLM ERROR:", repr(e))
+        return {"summary": notes[:300], "key_points": [], "decisions": [], "action_items": []}
+from app.services.llm import ask_llm_json
+
+
+def build_facts(data: dict, days_available: int | None) -> str:
+    items = data["items"]
+    critical_items = [i for i in items if i["is_critical"]]
+    critical = [i["title"] for i in critical_items]
+    critical_hours = sum(i["estimate_hours"] for i in critical_items)
+    longest = sorted(items, key=lambda i: i["estimate_hours"], reverse=True)[:3]
+    total_hours = sum(i["estimate_hours"] for i in items)
+    off_path = [i["title"] for i in items if not i["is_critical"]]
+    lines = [
+        f"Total tasks: {len(items)}",
+        f"Total estimated hours: {total_hours}",
+        f"Planned duration: {data['total_days']} days",
+        f"Critical path: {len(critical)} tasks, {critical_hours} hours "
+        "(any delay here delays the whole project): " + ", ".join(critical),
+        "Longest tasks: "
+        + ", ".join(f"{t['title']} ({t['estimate_hours']}h)" for t in longest),
+        "Tasks with slack (not on critical path): " + ", ".join(off_path),
+    ]
+    if days_available:
+        diff = data["total_days"] - days_available
+        if diff > 0:
+            lines.append(f"The plan is {diff} days LONGER than the {days_available} days available.")
+        else:
+            lines.append(f"The plan fits in the {days_available} days available.")
+    return "\n".join(lines)
+
+
+def make_recommendations(facts: str) -> list[dict]:
+    prompt = (
+        "You are a senior project manager advising a student software team. "
+        "Based ONLY on the project facts below, give 3 to 5 practical, specific "
+        "recommendations ordered by importance.\n"
+        "Rules:\n"
+        "- Every recommendation must name at least one task from the facts and "
+        "use its numbers (hours, days, counts).\n"
+        "- Each recommendation must be a concrete action the team can do this "
+        "week (for example: start a task earlier, split it, assign two people, "
+        "move spare capacity from a task with slack).\n"
+        "- Do NOT mention any tool, product, software or external service "
+        "(no Slack, Jira, Trello, etc.). Do not invent facts, dates or people.\n"
+        "- Do not give generic advice like 'communicate more' or 'monitor progress'.\n"
+        "- priority is High only for critical path tasks or when the plan is "
+        "longer than the available days. Otherwise Medium or Low.\n"
+        'Return ONLY a valid JSON list. Each item has "title" (max 8 words), "type" (one of Planning, Schedule, Workload, Requirement), '
+        '"reason" (1 to 2 sentences), "priority" (High, Medium or Low) and '
+        '"action" (an object that changes the project data, or {"type": "none"}).\n'
+        'action.type is one of: "set_priority" (value High/Medium/Low), '
+        '"set_hours" (value is an integer number of hours), "add_dependency" '
+        '(value is another task title from the facts), or "none".\n'
+        'action.task must be a task title copied exactly from the facts. '
+        'Use "none" when the advice cannot be expressed as one of those changes.\n\n'
+        "Project facts:\n" + facts
+    )
+    try:
+        items = ask_llm_json(prompt)
+        results = []
+        for i in items:
+            priority = str(i.get("priority", "Medium")).capitalize()
+            if priority not in ("High", "Medium", "Low"):
+                priority = "Medium"
+            rtype = str(i.get("type", "Planning")).capitalize()
+            if rtype not in ("Planning", "Schedule", "Workload", "Requirement"):
+                rtype = "Planning"
+            results.append(
+                {
+                    "title": str(i["title"])[:150],
+                    "type": rtype,
+                    "reason": str(i.get("reason", "")),
+                    "priority": priority,
+                    "action": i.get("action") if isinstance(i.get("action"), dict) else {"type": "none"},
+                }
+            )
+        return results[:6]
+    except Exception as e:
+        print("LLM ERROR:", repr(e))
+        return [
+            {
+                "title": "Protect the critical path",
+                "reason": "Delays on critical path tasks delay the whole project.",
+                "priority": "High",
+            }
+        ]
+"""Apply an accepted recommendation to the project data."""
+import json
+
+from app.models import ProjectTask
+
+
+def _find_task(db, project_id, title):
+    if not title:
+        return None
+    rows = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    low = str(title).strip().lower()
+    if not low:
+        return None
+    for t in rows:
+        if (t.title or "").strip().lower() == low:
+            return t
+    for t in rows:
+        if low in (t.title or "").lower():
+            return t
+    return None
+
+
+def apply_action(db, rec):
+    """Execute rec.action. Returns a short sentence, or "" when nothing ran."""
+    try:
+        action = json.loads(rec.action or "{}")
+    except Exception:
+        return ""
+    if not isinstance(action, dict):
+        return ""
+    kind = str(action.get("type") or "none").strip().lower()
+    if kind == "none":
+        return ""
+    task = _find_task(db, rec.project_id, action.get("task"))
+    if task is None:
+        return "Could not apply: no task matched " + repr(action.get("task")) + "."
+    value = action.get("value")
+    if kind == "set_priority":
+        priority = str(value or "").strip().capitalize()
+        if priority not in ("High", "Medium", "Low"):
+            return ""
+        if (task.priority or "Medium") == priority:
+            return ""
+        task.priority = priority
+        db.commit()
+        return "Applied: " + task.title + " priority set to " + priority + "."
+    if kind == "set_hours":
+        try:
+            hours = int(float(value))
+        except (TypeError, ValueError):
+            return ""
+        if hours <= 0 or hours > 400:
+            return ""
+        if task.estimate_hours == hours:
+            return ""
+        task.estimate_hours = hours
+        db.commit()
+        return "Applied: " + task.title + " estimate set to " + str(hours) + "h."
+    if kind == "add_dependency":
+        dep = str(value or "").strip()
+        if not dep:
+            return ""
+        deps = json.loads(task.depends_on or "[]")
+        if dep in deps:
+            return ""
+        deps.append(dep)
+        task.depends_on = json.dumps(deps)
+        db.commit()
+        return "Applied: " + task.title + " now depends on " + dep + "."
+    return ""
+import math
+from datetime import timedelta
+
+HOURS_PER_DAY = 6
+
+
+def build_roadmap(tasks: list[dict]) -> list[dict]:
+    titles = {t["title"] for t in tasks}
+    end_day = {}
+    result = []
+    remaining = list(tasks)
+
+    def place(task, start):
+        days = max(1, math.ceil(task["estimate_hours"] / HOURS_PER_DAY))
+        end_day[task["title"]] = start + days
+        result.append({**task, "start_day": start + 1, "end_day": start + days})
+
+    while remaining:
+        progressed = False
+        for task in list(remaining):
+            deps = [d for d in task["depends_on"] if d in titles]
+            if all(d in end_day for d in deps):
+                start = max((end_day[d] for d in deps), default=0)
+                place(task, start)
+                remaining.remove(task)
+                progressed = True
+        if not progressed:
+            for task in remaining:
+                place(task, 0)
+            break
+
+    return result
+
+
+
+def enrich(items: list[dict], start_date=None) -> dict:
+    by_title = {i["title"]: i for i in items}
+    last = max(items, key=lambda i: i["end_day"])
+    project_end = last["end_day"]
+    dependents = {i["title"]: [] for i in items}
+    for i in items:
+        for d in i["depends_on"]:
+            if d in dependents:
+                dependents[d].append(i)
+    ls = {}
+    for i in sorted(items, key=lambda x: -x["end_day"]):
+        kids = [k for k in dependents[i["title"]] if k["title"] in ls]
+        latest = min([ls[k["title"]] - 1 for k in kids]) if kids else project_end
+        dur = i["end_day"] - i["start_day"] + 1
+        ls[i["title"]] = latest - dur + 1
+    critical = {i["title"] for i in items if ls[i["title"]] <= i["start_day"]}
+
+    def to_date(day):
+        return start_date + timedelta(days=day - 1) if start_date else None
+
+    for i in items:
+        i["is_critical"] = i["title"] in critical
+        i["start_date"] = to_date(i["start_day"])
+        i["end_date"] = to_date(i["end_day"])
+
+    modules = {}
+    for i in items:
+        m = modules.setdefault(i["module_id"], {"start": i["start_day"], "end": i["end_day"]})
+        m["start"] = min(m["start"], i["start_day"])
+        m["end"] = max(m["end"], i["end_day"])
+    milestones = [
+        {"module_id": k, "start_day": v["start"], "end_day": v["end"], "end_date": to_date(v["end"])}
+        for k, v in sorted(modules.items(), key=lambda kv: kv[1]["end"])
+    ]
+    return {
+        "total_days": last["end_day"],
+        "finish_date": to_date(last["end_day"]),
+        "milestones": milestones,
+        "items": items,
+    }
+from datetime import timedelta
+
+HOURS_PER_DAY = 6
+
+
+def _day_to_date(start_date, day):
+    return start_date + timedelta(days=day - 1) if start_date else None
+
+
+def detect_conflicts(items, roles, deadline=None, start_date=None):
+    conflicts = []
+    if deadline and items:
+        finish = max(i["end_date"] for i in items if i.get("end_date"))
+        if finish and finish > deadline:
+            late = (finish - deadline).days
+            conflicts.append({
+                "type": "deadline_overrun",
+                "message": "Project finishes " + finish.isoformat() + ", " + str(late) + " days after the deadline",
+                "task_ids": [],
+            })
+    per_role_day = {}
+    for i in items:
+        role = roles.get(i["task_id"]) or "Unassigned"
+        span = max(1, i["end_day"] - i["start_day"] + 1)
+        hours = (i.get("estimate_hours") or 0) / span
+        for d in range(i["start_day"], i["end_day"] + 1):
+            key = (role, d)
+            per_role_day[key] = per_role_day.get(key, 0) + hours
+    for role, d in sorted(per_role_day, key=lambda k: (k[1], k[0])):
+        h = per_role_day[(role, d)]
+        if h > HOURS_PER_DAY:
+            conflicts.append({
+                "type": "over_allocation",
+                "message": role + " has " + str(round(h, 1)) + "h on day " + str(d),
+                "role": role,
+                "day": d,
+                "date": _day_to_date(start_date, d),
+            })
+    return conflicts
+
+
+def build_milestones(items, module_names, start_date):
+    ends = {}
+    for i in items:
+        ends[i["module_id"]] = max(ends.get(i["module_id"], 0), i["end_day"])
+    out = []
+    for mid, day in sorted(ends.items(), key=lambda kv: kv[1]):
+        out.append({
+            "name": (module_names.get(mid) or ("Module " + str(mid))) + " complete",
+            "due_date": _day_to_date(start_date, day),
+            "status": "Pending",
+            "module_id": mid,
+        })
+    if items:
+        out.append({
+            "name": "Project delivery",
+            "due_date": _day_to_date(start_date, max(ends.values())),
+            "status": "Pending",
+            "module_id": None,
+        })
+    return out
+
+
+def level_by_role(items, roles):
+    placed = {}
+    free = {}
+    for i in sorted(items, key=lambda x: (x["start_day"], x["end_day"])):
+        role = roles.get(i["task_id"]) or "Unassigned"
+        span = max(1, i["end_day"] - i["start_day"] + 1)
+        start = i["start_day"]
+        for d in i["depends_on"]:
+            dep = placed.get(d)
+            if dep:
+                start = max(start, dep["end_day"] + 1)
+        start = max(start, free.get(role, 1))
+        end = start + span - 1
+        i["start_day"] = start
+        i["end_day"] = end
+        free[role] = end + 1
+        placed[i["title"]] = i
+    return items
+from app.services.analyzer import pick_module_text
+from app.services.llm import ask_llm_json
+
+KEYS = ["actors", "technologies", "dependencies", "ambiguities", "missing_info"]
+
+
+def extract_insights(text: str) -> dict:
+    section = pick_module_text(text)
+    prompt = (
+        "You are a senior business analyst. Read this part of an SRS. Return ONLY "
+        "valid JSON with these keys, each a list of short strings: "
+        '"actors" (user roles and systems that interact with the product), '
+        '"technologies" (technology stack and tools mentioned), '
+        '"dependencies" (external services or systems the product depends on), '
+        '"ambiguities" (unclear or contradictory statements in the SRS), '
+        '"missing_info" (important details the SRS does not specify). '
+        "Use only what is written in the text. Maximum 10 items per list. "
+        "If a list has nothing, return an empty list.\n\n" + section
+    )
+    try:
+        data = ask_llm_json(prompt)
+        return {k: [str(x)[:300] for x in data.get(k, [])][:10] for k in KEYS}
+    except Exception as e:
+        print("LLM ERROR:", repr(e))
+        return {k: [] for k in KEYS}
+"""Read this repo's own source so the chat answers about the real code."""
+import ast
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SKIP_DIRS = {"__pycache__", ".git", ".venv", "venv", "node_modules", ".idea", ".vscode", "static", "downloads"}
+CORE = ["app/main.py", "app/models.py", "app/database.py", "app/schemas.py"]
+MAX_FILES = 8
+MAX_CHARS_PER_FILE = 3500
+MAX_TOTAL = 24000
+
+
+SELF = Path(__file__).resolve()
+
+
+def _iter_files():
+    for path in ROOT.rglob("*.py"):
+        if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        if path.resolve() == SELF:
+            continue
+        yield path
+
+
+def file_tree() -> str:
+    rels = sorted(str(p.relative_to(ROOT)) for p in _iter_files())
+    return "\n".join(rels)
+
+
+def _score(path: Path, text: str, words) -> int:
+    name = str(path.relative_to(ROOT)).lower()
+    score = sum(3 for w in words if w in name)
+    low = text.lower()
+    score += sum(1 for w in words if w in low)
+    return score
+
+
+def build_codebase_block(question: str) -> str:
+    words = re.findall(r"[a-zA-Z_]{3,}", (question or "").lower())
+    files = list(_iter_files())
+    if not files:
+        return ""
+
+    chosen = []
+    for rel in CORE:
+        p = ROOT / rel
+        if p.exists():
+            chosen.append(p)
+
+    scored = []
+    for p in files:
+        if p in chosen:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        scored.append((_score(p, text, words), p))
+    scored.sort(key=lambda item: -item[0])
+
+    for score, p in scored:
+        if score <= 0 or len(chosen) >= MAX_FILES:
+            break
+        chosen.append(p)
+
+    parts = ["FILE TREE:\n" + file_tree()]
+    total = 0
+    for p in chosen:
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        parts.append("FILE " + str(p.relative_to(ROOT)) + ":\n" + text[:MAX_CHARS_PER_FILE])
+        total += len(text[:MAX_CHARS_PER_FILE])
+        if total >= MAX_TOTAL:
+            break
+
+    return "PROJECT CODEBASE (the real files of this repo):\n\n" + "\n\n".join(parts)
+
+
+IMPORT_RE = re.compile(r"^[ \t]*from[ \t]+(app[\w\.]*)[ \t]+import[ \t]+(.+)$", re.M)
+
+
+def _module_path(dotted):
+    rel = dotted.replace(".", "/")
+    p = ROOT / (rel + ".py")
+    if p.exists():
+        return p
+    p2 = ROOT / rel / "__init__.py"
+    if p2.exists():
+        return p2
+    return None
+
+
+def defined_names(path):
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return set()
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+    return names
+
+
+def check_answer_imports(answer):
+    problems = []
+    for module, names in IMPORT_RE.findall(answer or ""):
+        module = module.strip()
+        path = _module_path(module)
+        if path is None:
+            problems.append(module + " does not exist in this repo")
+            continue
+        have = defined_names(path)
+        missing = []
+        flat = names.replace("(", " ").replace(")", " ").replace("\\", " ")
+        for raw in flat.split(","):
+            name = raw.strip().split(" as ")[0].strip()
+            if name and name not in have:
+                missing.append(name)
+        if missing:
+            problems.append(", ".join(missing) + " is missing from " + module)
+    if not problems:
+        return ""
+    lines = ["---", "VERIFY (checked against your real files):"]
+    lines.extend("- " + p for p in problems)
+    lines.append("Add these before using this code.")
+    return "\n".join(lines)
+"""Guided proposal writer.
+
+Turns a short idea into a full project proposal one question at a time.
+The client keeps the conversation and sends it back on every call, so there is
+no new table and no migration: the finished proposal is stored as an ordinary
+SRSDocument, which means generate-full-srs can read it straight away.
+"""
+
+import re
+
+from app.services.llm import ask_llm, ask_llm_json
+
+NEEDED = [
+    ("problem", "the problem the project solves and who suffers from it"),
+    ("users", "who will actually use it, split into the kinds of user"),
+    ("features", "the main things the product must do, at least five"),
+    ("stack", "the technologies the team will really use"),
+    ("team", "how many people are on the team"),
+    ("scope", "what is out of scope for this release, and the deadline"),
+]
+
+MAX_TURNS = 8
+
+
+def _clean_history(history) -> list:
+    cleaned = []
+    for item in history or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        role = "supervisor" if str(item.get("role") or "user") == "supervisor" else "user"
+        cleaned.append({"role": role, "text": text[:2000]})
+    return cleaned
+
+
+def _history_text(history) -> str:
+    if not history:
+        return "(nothing yet, this is the first message)"
+    lines = []
+    for item in history:
+        who = "Student" if item["role"] == "user" else "Supervisor"
+        lines.append(who + ": " + item["text"])
+    return "\n".join(lines)
+
+
+def _needed_text() -> str:
+    return "\n".join("- " + name + ": " + hint for name, hint in NEEDED)
+
+
+def _missing_field(history) -> str:
+    """Which of the six things is still missing or too vague. Never asks a question."""
+    prompt = (
+        "You are a project supervisor checking whether a student has said enough for "
+        "a graduation project proposal.\n"
+        "The proposal needs exactly these things:\n"
+        + _needed_text() + "\n\n"
+        "Read the conversation and pick the ONE thing that is still missing or too "
+        "vague to write the proposal from. Prefer the earliest one in the list above.\n"
+        'Return ONLY valid JSON: {"field": "<one of: problem, users, features, stack, '
+        'team, scope, done>"}. Use "done" only when every one of them is clear enough '
+        "to write a proposal from.\n\n"
+        "Conversation:\n" + _history_text(history)
+    )
+    data = ask_llm_json(prompt)
+    field = ""
+    if isinstance(data, dict):
+        field = str(data.get("field") or "").strip().lower()
+    known = [name for name, _ in NEEDED]
+    return field if field in known or field == "done" else "problem"
+
+
+def _question_for(field: str, history) -> str:
+    """One short question about one thing, in the student's own dialect."""
+    hint = dict(NEEDED).get(field, "")
+    prompt = (
+        "You are a friendly project supervisor talking to a student about their "
+        "graduation project proposal.\n"
+        f"Ask the student one question that gets them to tell you about: {hint}.\n"
+        "Rules: one sentence only. One question mark. Do not ask about anything "
+        "else. Do not add a second clause, a list or an example request. Do not "
+        "repeat anything they already told you. At most 18 words. Write it in the "
+        "same language and dialect the student used, the way you would say it out "
+        "loud.\n\n"
+        "Conversation so far:\n" + _history_text(history)
+    )
+    text = ask_llm(prompt) or ""
+    return _tidy_question(text, field)
+
+
+FALLBACK_QUESTIONS = {
+    "problem": "إيه المشكلة اللي عايز المشروع ده يحلها؟",
+    "users": "مين اللي هيستخدم النظام ده بالظبط؟",
+    "features": "إيه أهم خمس حاجات عايز النظام يعملها؟",
+    "stack": "إيه التقنيات اللي هتستخدمها في المشروع؟",
+    "team": "التيم كام واحد؟",
+    "scope": "إيه اللي بره نطاق المشروع في النسخة دي؟",
+}
+
+
+def _tidy_question(text: str, field: str = "problem") -> str:
+    """Accept the model's question only when it is one clean sentence."""
+    fallback = FALLBACK_QUESTIONS.get(field, FALLBACK_QUESTIONS["problem"])
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip().strip('"').strip()
+    if not cleaned:
+        return fallback
+    for separator in ("،", ",", "؛"):
+        if separator in cleaned:
+            return fallback
+    for mark in ("؟", "?"):
+        if mark in cleaned:
+            cleaned = cleaned.split(mark)[0].strip()
+    words = cleaned.split()
+    if len(words) < 5 or len(cleaned) < 18:
+        return fallback
+    if len(words) > 20:
+        return fallback
+    return cleaned.rstrip(" .!") + "؟"
+
+
+def next_step(history) -> dict:
+    """Ask the single most useful next question, or say the picture is complete."""
+    history = _clean_history(history)
+    if len([h for h in history if h["role"] == "user"]) >= MAX_TURNS:
+        return {"done": True, "field": "done", "question": ""}
+
+    field = _missing_field(history)
+    if field == "done":
+        return {"done": True, "field": "done", "question": ""}
+
+    question = FALLBACK_QUESTIONS.get(field, FALLBACK_QUESTIONS["problem"])
+    return {"done": False, "field": field, "question": question}
+
+
+def build_proposal(history, title: str = "") -> str:
+    """Write the proposal itself from everything the student has said."""
+    history = _clean_history(history)
+    prompt = (
+        "Write the project proposal described in the conversation below. It is a "
+        "graduation project proposal for a university faculty.\n"
+        "Plain text, no markdown symbols, no bold, no bullets with asterisks. "
+        "Use these numbered headings, in this order, and nothing else:\n"
+        "1. Project Title\n2. Problem Statement\n3. Objectives\n4. Target Users\n"
+        "5. Main Features\n6. Technology Stack\n7. Team and Roles\n"
+        "8. Scope and Out of Scope\n9. Risks\n10. Timeline\n\n"
+        "Rules: use only what the conversation says. Where the student did not "
+        "say something, write [to be confirmed] instead of inventing it. Under "
+        "Main Features write 6 to 10 numbered features, each one sentence. "
+        "700 to 1000 words in total. Write in the same language the student used. "
+        + (("Suggested project name: " + title + "\n\n") if title else "\n")
+        + "Conversation:\n" + _history_text(history)
+    )
+    text = ask_llm(prompt)
+    text = re.sub(r"\*\*|__|^#+\s*", "", text or "").strip()
+    if not text:
+        raise ValueError("the model returned an empty proposal")
+    return text
+
+
+import json as J
+import os as O
+
+
+def _f(p):
+    d = O.path.join(O.path.dirname(O.path.dirname(O.path.dirname(O.path.abspath(__file__)))), "uploads")
+    O.makedirs(d, exist_ok=True)
+    return O.path.join(d, "pc%s.json" % p)
+
+
+def advance(p, m, h=None):
+    try:
+        s = J.load(open(_f(p), encoding="utf-8"))
+    except Exception:
+        s = [x for x in (h or []) if isinstance(x, dict)]
+    if (m or "").strip():
+        s.append({"role": "user", "text": m.strip()})
+    J.dump(s, open(_f(p), "w", encoding="utf-8"), ensure_ascii=False)
+    return s
+# ===== FILE: app/schemas.py ===== (paste this into app/schemas.py)
+from datetime import datetime
+from typing import Literal
+from pydantic import BaseModel, Field
+from datetime import date
+
+
+class ProjectCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=255)
+    code: str | None = None
+    project_type: str | None = None
+    academic_year_id: int | None = None
+
+
+class ProjectOut(BaseModel):
+    id: int
+    title: str
+    code: str | None = None
+    project_type: str | None = None
+    status: str | None = None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ProjectReview(BaseModel):
+    decision: Literal["Approved", "Rejected"]
+
+
+class SRSOut(BaseModel):
+    id: int
+    project_id: int
+    file_name: str
+    file_size: int | None = None
+    version: str | None = None
+    status: str | None = None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class AnalysisOut(BaseModel):
+    id: int
+    project_id: int
+    srs_id: int
+    summary: str | None = None
+    requirements: list[str]
+    created_at: datetime
+
+
+class ModuleOut(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    priority: str = "Medium"
+    status: str = "AI-Generated"
+    requirements: list[str] = []
+    depends_on: list[str] = []
+    reasoning: str | None = None
+
+
+class ModuleCreate(BaseModel):
+    name: str
+    description: str | None = None
+    priority: str = "Medium"
+
+
+class ModuleUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    priority: str | None = None
+
+
+class TaskOut(BaseModel):
+    id: int
+    module_id: int
+    title: str
+    description: str | None = None
+    estimate_hours: int | None = None
+    priority: str = "Medium"
+    status: str = "AI-Generated"
+    depends_on: list[str] = []
+    role: str | None = None
+
+
+class TaskCreate(BaseModel):
+    module_id: int
+    title: str
+    description: str | None = None
+    estimate_hours: int | None = None
+    priority: str = "Medium"
+    depends_on: list[str] = []
+    role: str | None = None
+
+
+class TaskUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    estimate_hours: int | None = None
+    priority: str | None = None
+    depends_on: list[str] | None = None
+    role: str | None = None
+
+
+class RoadmapItemOut(BaseModel):
+    task_id: int
+    module_id: int
+    title: str
+    estimate_hours: int
+    start_day: int
+    end_day: int
+    depends_on: list[str] = []
+    is_critical: bool = False
+    start_date: date | None = None
+    end_date: date | None = None
+
+
+class MilestoneOut(BaseModel):
+    module_id: int
+    start_day: int
+    end_day: int
+    end_date: date | None = None
+
+
+class RoadmapOut(BaseModel):
+    total_days: int
+    finish_date: date | None = None
+    warning: str | None = None
+    milestones: list[MilestoneOut]
+    items: list[RoadmapItemOut]
+
+
+class ChatIn(BaseModel):
+    question: str
+    session_id: int | None = None
+
+
+class ChatOut(BaseModel):
+    session_id: int
+    answer: str
+    sources: list[str] = []
+
+
+class MeetingIn(BaseModel):
+    notes: str
+    title: str | None = None
+    meeting_date: datetime | None = None
+    participants: list[str] = []
+
+
+class MeetingOut(BaseModel):
+    id: int
+    title: str | None = None
+    meeting_date: datetime | None = None
+    participants: list[str] = []
+    summary: str | None = None
+    key_points: list[str] = []
+    decisions: list[str] = []
+    action_items: list = []
+    created_at: datetime
+
+
+class RecommendationOut(BaseModel):
+    title: str
+    reason: str
+    priority: str
+
+
+class InsightOut(BaseModel):
+    id: int
+    actors: list[str] = []
+    technologies: list[str] = []
+    dependencies: list[str] = []
+    ambiguities: list[str] = []
+    missing_info: list[str] = []
+    created_at: datetime
+
+
+class InsightEdit(BaseModel):
+    actors: list[str] | None = None
+    technologies: list[str] | None = None
+    dependencies: list[str] | None = None
+    ambiguities: list[str] | None = None
+    missing_info: list[str] | None = None
+
+
+class RoadmapTaskUpdate(BaseModel):
+    start_date: str | None = None
+    end_date: str | None = None
+
+
+class AnalysisUpdate(BaseModel):
+    summary: str | None = None
+    requirements: list[str] | None = None
+
+
+class ReadmeRequest(BaseModel):
+    projectId: int
+    projectTitle: str = ""
+    description: str = ""
+    repositoryUrl: str | None = None
+    licenseType: str | None = None
+    techStack: list[str] = []
+    sections: list[str] = []
+    aiPrompt: str | None = None
+
+
+class SrsAnalyzeRequest(BaseModel):
+    projectId: int
+    srsId: int | None = None
+    rawText: str | None = None
+
+
+class ReportCompileRequest(BaseModel):
+    projectId: int
+    reportType: str = "WEEKLY"
+    title: str | None = None
+    startDate: str | None = None
+    endDate: str | None = None
+    includeGit: bool = False
+    includeTasks: bool = True
+    includeMeetings: bool = True
+    includeFeedback: bool = False
+    notes: str | None = None
+
+
+class DiagramSuggestRequest(BaseModel):
+    projectId: int
+    diagramType: str = "AUTO"
+    featureScope: str | None = None
+# ===== FILE: app/models.py ===== (paste this into app/models.py)
+from datetime import datetime
+
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
+from app.database import Base
+
+class Project(Base):
+    __tablename__ = "projects"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(255), nullable=False)
+    code = Column(String(50), nullable=True)
+    project_type = Column(String(50), nullable=True)
+    status = Column(String(50), nullable=True)
+    academic_year_id = Column(Integer, nullable=True)
+    # additions (not in SRS, needed by the AI roadmap)
+    start_date = Column(DateTime, nullable=True)
+    deadline = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    # team roles as a JSON list, e.g. ["UI", "Frontend", "Backend", "AI", "Testing"]
+    team_roles = Column(Text, nullable=True)
+
+
+class SRSDocument(Base):
+    __tablename__ = "srs_documents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    file_name = Column(String(255), nullable=False)
+    file_path = Column(String(500), nullable=False)
+    file_size = Column(Integer, nullable=True)
+    version = Column(String(20), default="v1.0")
+    status = Column(String(30), default="UPLOADED")
+    uploaded_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    extracted_text = Column(Text, nullable=True)
+
+
+class ProjectAnalysis(Base):
+    __tablename__ = "project_analyses"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    srs_id = Column(Integer, ForeignKey("srs_documents.id"), nullable=False)
+    summary = Column(Text, nullable=True)
+    requirements = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectModule(Base):
+    __tablename__ = "project_modules"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    analysis_id = Column(Integer, ForeignKey("project_analyses.id"), nullable=False)
+    name = Column(Text, nullable=False)
+    description = Column(Text, nullable=True)
+    priority = Column(Text, nullable=True)
+    requirement_mapping = Column(Text, nullable=True)
+    depends_on = Column(Text, nullable=True)
+    status = Column(Text, default="AI-Generated")
+    reasoning = Column(Text, nullable=True)
+
+
+class ProjectTask(Base):
+    __tablename__ = "project_tasks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    module_id = Column(Integer, ForeignKey("project_modules.id"), nullable=False)
+    title = Column(Text, nullable=False)
+    description = Column(Text, nullable=True)
+    estimate_hours = Column(Integer, nullable=True)
+    depends_on = Column(Text, nullable=True)
+    priority = Column(Text, default="Medium")
+    status = Column(Text, default="AI-Generated")
+    # which team role does this task belong to (UI / Frontend / Backend / AI / Testing ...)
+    role = Column(Text, nullable=True)
+
+
+class ProjectMeeting(Base):
+    __tablename__ = "project_meetings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    notes = Column(Text, nullable=False)
+    summary = Column(Text, nullable=True)
+    decisions = Column(Text, nullable=True)
+    title = Column(Text, nullable=True)
+    meeting_date = Column(DateTime, nullable=True)
+    participants = Column(Text, nullable=True)
+    key_points = Column(Text, nullable=True)
+    action_items = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectInsight(Base):
+    __tablename__ = "project_insights"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    actors = Column(Text, nullable=True)
+    technologies = Column(Text, nullable=True)
+    dependencies = Column(Text, nullable=True)
+    ambiguities = Column(Text, nullable=True)
+    missing_info = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+    _tablename_ = "chat_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    title = Column(Text, default="New chat")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    _tablename_ = "chat_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(Integer, ForeignKey("chat_sessions.id"), nullable=False)
+    role = Column(Text, nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SRSChunk(Base):
+    __tablename__ = "srs_chunks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    chunk_index = Column(Integer, nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class RoadmapOverride(Base):
+    __tablename__ = "roadmap_overrides"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    task_id = Column(Integer, nullable=False)
+    start_date = Column(Text, nullable=True)
+    end_date = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectRecommendation(Base):
+    __tablename__ = "project_recommendations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    title = Column(Text, nullable=False)
+    reason = Column(Text, default="")
+    priority = Column(Text, default="Medium")
+    status = Column(Text, default="New")
+    type = Column(Text, default="Planning")
+    task_id = Column(Integer, nullable=True)
+    action = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Roadmap(Base):
+    __tablename__ = "roadmaps"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    start_date = Column(DateTime, nullable=True)
+    end_date = Column(DateTime, nullable=True)
+    estimated_duration = Column(Integer, nullable=True)
+    status = Column(String(30), default="Draft")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class RoadmapMilestone(Base):
+    __tablename__ = "roadmap_milestones"
+
+    id = Column(Integer, primary_key=True, index=True)
+    roadmap_id = Column(Integer, ForeignKey("roadmaps.id"), nullable=False)
+    name = Column(Text, nullable=False)
+    due_date = Column(DateTime, nullable=True)
+    status = Column(String(30), default="Pending")
+
+
+class ReadmeConfig(Base):
+    __tablename__ = "readme_configs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    title = Column(Text, nullable=False)
+    content = Column(Text, nullable=True)
+    tech_stack = Column(Text, nullable=True)
+    sections = Column(Text, nullable=True)
+    synced_to_git = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SRSIssue(Base):
+    __tablename__ = "srs_issues"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    srs_id = Column(Integer, nullable=True)
+    rule = Column(Text, nullable=True)
+    target = Column(Text, nullable=True)
+    suggestion = Column(Text, nullable=True)
+    severity = Column(Text, default="MEDIUM")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AcademicReport(Base):
+    __tablename__ = "academic_reports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    title = Column(Text, nullable=False)
+    report_type = Column(Text, default="WEEKLY")
+    content_json = Column(Text, nullable=True)
+    created_by = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectDiagram(Base):
+    __tablename__ = "project_diagrams"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    diagram_type = Column(Text, nullable=False)
+    feature_scope = Column(Text, nullable=True)
+    mermaid_code = Column(Text, nullable=True)
+    explanation = Column(Text, nullable=True)
+    priority = Column(Text, default="MEDIUM")
+    image_svg_path = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

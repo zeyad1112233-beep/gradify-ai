@@ -4,7 +4,6 @@ import json
 from app.models import ProjectTask
 
 
-
 def _find_task(db, project_id, title):
     if not title:
         return None

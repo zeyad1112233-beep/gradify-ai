@@ -113,6 +113,10 @@ def build_srs_chunks(project_id: int, db: Session = Depends(get_db)):
 def chat(project_id: int, payload: ChatIn, db: Session = Depends(get_db)):
     get_project_or_404(project_id, db)
 
+    payload.question = (payload.question or "").strip()
+    if not payload.question:
+        raise HTTPException(status_code=400, detail="Ask a question first")
+
     session = None
     if payload.session_id is not None:
         session = (

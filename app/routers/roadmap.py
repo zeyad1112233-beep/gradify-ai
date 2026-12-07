@@ -134,7 +134,7 @@ def export_roadmap(
     deadline: date | None = None,
     db: Session = Depends(get_db),
 ):
-    project, data = build_data(project_id, start_date, deadline, db)
+    project, data = build_data(project_id, start_date or date.today(), deadline, db)
     name = getattr(project, "name", None) or getattr(project, "title", None) or f"Project {project_id}"
     pdf = build_roadmap_pdf(data, name)
     return Response(
@@ -216,6 +216,19 @@ def get_saved_roadmap(project_id: int, db: Session = Depends(get_db)):
     }
 
 
+@router.patch("/{project_id}/roadmap/saved")
+def approve_saved_roadmap(project_id: int, payload: dict, db: Session = Depends(get_db)):
+    rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
+    if not rm:
+        raise HTTPException(status_code=404, detail="No roadmap generated yet")
+    status = str(payload.get("status") or "Approved").strip()
+    if status not in ("Approved", "Pending"):
+        raise HTTPException(status_code=400, detail="Status must be Approved or Pending")
+    rm.status = status
+    db.commit()
+    return {"roadmap_id": rm.id, "status": rm.status}
+
+
 def _add_ms(project_id, payload, db):
     rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
     if not rm:
@@ -239,6 +252,13 @@ def add_milestone(project_id: int, payload: dict, db: Session = Depends(get_db))
 @router.patch("/{project_id}/roadmap/milestones/{milestone_id}")
 def update_milestone(project_id: int, milestone_id: int, payload: dict, db: Session = Depends(get_db)):
     row = db.query(_MS).filter(_MS.id == milestone_id).first()
+    _ok = False
+    if row:
+        _rm = db.query(_RM).filter(_RM.id == row.roadmap_id).first()
+        if _rm and _rm.project_id == project_id:
+            _ok = True
+    if not _ok:
+        row = None
     if not row:
         raise HTTPException(status_code=404, detail="Milestone not found")
     if payload.get("name"):
@@ -254,6 +274,15 @@ def update_milestone(project_id: int, milestone_id: int, payload: dict, db: Sess
 
 @router.delete("/{project_id}/roadmap/milestones/{milestone_id}")
 def delete_milestone(project_id: int, milestone_id: int, db: Session = Depends(get_db)):
-    n = db.query(_MS).filter(_MS.id == milestone_id).delete()
+    row = db.query(_MS).filter(_MS.id == milestone_id).first()
+    _ok = False
+    if row:
+        _rm = db.query(_RM).filter(_RM.id == row.roadmap_id).first()
+        if _rm and _rm.project_id == project_id:
+            _ok = True
+    n = 0
+    if _ok:
+        db.delete(row)
+        n = 1
     db.commit()
     return {"deleted": bool(n)}

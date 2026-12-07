@@ -1,0 +1,4806 @@
+"""Endpoints for turning a short idea into an SRS.
+
+Two ways in:
+  POST /api/v1/ideas                         -> creates the project AND the SRS
+  POST /api/v1/projects/{id}/generate-srs    -> generates an SRS for an existing project
+
+Both store the generated text in SRSDocument.extracted_text with status
+"GENERATED", so /analyze, modules and tasks work exactly as they do for an
+uploaded file. No new tables, no migration.
+
+Paths are written in full (no router prefix) on purpose: a short path like
+/api/v1/projects/from-idea would be captured by GET /api/v1/projects/{project_id}
+and answered with 405 Method Not Allowed.
+"""
+
+import json
+import os
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, SRSDocument
+from app.services.idea import idea_to_srs, normalize_roles, srs_to_text
+from app.services.proposal import advance as proposal_advance, build_proposal, next_step as proposal_next_step
+from app.services.srs_pdf import render_srs_pdf
+from app.services.srs_writer import counts as srs_counts, generate_full_srs, pdf_document, render_srs
+
+
+# ---------------------------------------------------------------------------
+# BACKEND - not part of the AI discussion
+# (FastAPI endpoints, database access, response shaping)
+# ---------------------------------------------------------------------------
+
+
+router = APIRouter(tags=["AI Idea"])
+
+
+class IdeaIn(BaseModel):
+    idea: str = Field(min_length=10, max_length=2000)
+    team_size: int = Field(default=5, ge=1, le=50)
+    roles: list[str] | None = None
+
+
+class GeneratedSRSOut(BaseModel):
+    project_id: int
+    srs_id: int
+    project_name: str
+    summary: str
+    requirements_count: int
+    modules_count: int
+    roles: list[str]
+    assumptions: list[str]
+    preview: str
+
+
+def _save_srs(db: Session, project: Project, srs: dict) -> SRSDocument:
+    text = srs_to_text(srs)
+    doc = SRSDocument(
+        project_id=project.id,
+        file_name="generated-srs.txt",
+        file_path="",
+        file_size=len(text.encode("utf-8")),
+        version="v1.0",
+        status="GENERATED",
+        uploaded_by="AI",
+        extracted_text=text,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+
+    if not (project.title or "").strip() or project.title.strip().lower() in {"new project", "untitled"}:
+        project.title = srs["project_name"]
+        db.commit()
+
+    return doc
+
+
+def _out(project_id: int, doc: SRSDocument, srs: dict, roles: list[dict]) -> GeneratedSRSOut:
+    return GeneratedSRSOut(
+        project_id=project_id,
+        srs_id=doc.id,
+        project_name=srs["project_name"],
+        summary=srs["summary"],
+        requirements_count=len(srs["functional_requirements"]),
+        modules_count=len(srs["modules"]),
+        roles=[r["name"] for r in roles],
+        assumptions=srs["assumptions"],
+        preview=(doc.extracted_text or "")[:1200],
+    )
+
+
+@router.post("/api/v1/ideas", response_model=GeneratedSRSOut, status_code=201)
+def create_project_from_idea(body: IdeaIn, db: Session = Depends(get_db)):
+    roles = normalize_roles(body.roles)
+    try:
+        srs = idea_to_srs(body.idea, body.team_size, roles)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    project = Project(
+        title=srs["project_name"][:255],
+        code=None,
+        project_type="AI-Generated",
+        status="Planning",
+    )
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+    project.team_roles = json.dumps(roles)
+    db.commit()
+
+    doc = _save_srs(db, project, srs)
+    return _out(project.id, doc, srs, roles)
+
+
+@router.post("/api/v1/projects/{project_id}/generate-srs", response_model=GeneratedSRSOut, status_code=201)
+def generate_srs_from_idea(project_id: int, body: IdeaIn, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    roles = normalize_roles(body.roles)
+    try:
+        srs = idea_to_srs(body.idea, body.team_size, roles)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    project.team_roles = json.dumps(roles)
+    db.commit()
+    doc = _save_srs(db, project, srs)
+    return _out(project_id, doc, srs, roles)
+
+
+# ---------------------------------------------------------------------------
+# Full SRS writer: an uploaded proposal becomes the same per-page SRS format
+# the team writes by hand (modules, then 14 sections for every page).
+# ---------------------------------------------------------------------------
+
+
+class ProposalChatIn(BaseModel):
+    message: str = Field(default="", max_length=4000)
+    history: list[dict] | None = None
+    title: str | None = None
+
+
+class ProposalChatOut(BaseModel):
+    done: bool
+    field: str
+    question: str
+    proposal: str
+    srs_id: int | None = None
+
+
+class FullSRSOut(BaseModel):
+    project_id: int
+    srs_id: int
+    modules_count: int
+    pages_count: int
+    requirements_count: int
+    pdf_url: str
+    preview: str
+
+
+def _uploads_dir() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    path = os.path.join(root, "uploads")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+@router.post(
+    "/api/v1/projects/{project_id}/generate-full-srs",
+    response_model=FullSRSOut,
+    status_code=201,
+)
+def generate_full_srs_for_project(project_id: int, title: str | None = None,
+                                  db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    source = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.project_id == project_id)
+        .order_by(SRSDocument.id.desc())
+        .first()
+    )
+    if not source or not source.extracted_text:
+        raise HTTPException(status_code=400, detail="Upload a proposal first")
+
+    stored_roles = None
+    if project.team_roles:
+        try:
+            stored_roles = json.loads(project.team_roles)
+        except ValueError:
+            stored_roles = None
+    roles = normalize_roles(stored_roles)
+    doc_title = (title or project.title or "").strip() or "Untitled Project"
+
+    try:
+        srs = generate_full_srs(source.extracted_text, doc_title, roles)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    text = render_srs(doc_title, srs["modules"], srs)
+    doc = SRSDocument(
+        project_id=project.id,
+        file_name="generated-full-srs.txt",
+        file_path="",
+        file_size=len(text.encode("utf-8")),
+        version="v1.0",
+        status="GENERATED",
+        uploaded_by="AI",
+        extracted_text=text,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+
+    pdf_doc = pdf_document(srs, doc_title)
+    pdf_path = os.path.join(_uploads_dir(), "srs_%d.pdf" % doc.id)
+    try:
+        render_srs_pdf(pdf_doc, pdf_path)
+        doc.file_path = pdf_path
+        doc.file_size = os.path.getsize(pdf_path)
+        db.commit()
+    except Exception as exc:  # the text SRS is still valid without the PDF
+        print("PDF RENDER ERROR:", repr(exc))
+        pdf_path = ""
+
+    totals = srs_counts(srs["modules"])
+    return FullSRSOut(
+        project_id=project_id,
+        srs_id=doc.id,
+        modules_count=totals["modules"],
+        pages_count=totals["pages"],
+        requirements_count=totals["requirements"],
+        pdf_url=("/api/v1/projects/%d/srs/%d/pdf" % (project_id, doc.id)) if pdf_path else "",
+        preview=text[:1200],
+    )
+
+
+@router.get("/api/v1/projects/{project_id}/srs/{srs_id}/pdf")
+def download_srs_pdf(project_id: int, srs_id: int, db: Session = Depends(get_db)):
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.id == srs_id, SRSDocument.project_id == project_id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="SRS not found")
+    path = doc.file_path or ""
+    if not os.path.basename(path).startswith("srs_") or not path.lower().endswith(".pdf"):
+        raise HTTPException(status_code=404, detail="This SRS has no generated PDF")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="The PDF file is missing - run generate-full-srs again")
+    return FileResponse(path, media_type="application/pdf", filename="srs_%d.pdf" % doc.id)
+
+
+# ---------------------------------------------------------------------------
+# Guided proposal writer: a short conversation becomes a proposal document,
+# stored as a normal SRSDocument so generate-full-srs can read it next.
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/v1/projects/{project_id}/proposal/chat", response_model=ProposalChatOut)
+def proposal_chat(project_id: int, data: ProposalChatIn, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    history = proposal_advance(project_id, data.message, data.history)
+    if not history:
+        raise HTTPException(status_code=400, detail="Send the first message first")
+
+    step = proposal_next_step(history)
+    if not step.get("done"):
+        return ProposalChatOut(
+            done=False,
+            field=step.get("field") or "problem",
+            question=step.get("question") or "",
+            proposal="",
+            srs_id=None,
+        )
+
+    try:
+        text = build_proposal(history, data.title or project.title or "")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    doc = SRSDocument(
+        project_id=project.id,
+        file_name="proposal-from-chat.txt",
+        file_path="",
+        file_size=len(text.encode("utf-8")),
+        version="v1.0",
+        status="UPLOADED",
+        uploaded_by="AI",
+        extracted_text=text,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+    return ProposalChatOut(done=True, field="done", question="", proposal=text, srs_id=doc.id)
+
+PAGE = """<!doctype html><meta charset=utf-8><title>Gradify</title>
+<style>
+body{font:16px system-ui;max-width:680px;margin:auto;padding:16px;background:#111;color:#eee}
+p{margin:6px 0;padding:8px 10px;border-radius:8px;background:#1b1f27;white-space:pre-wrap}
+.me{background:#26405c}
+button{padding:8px 14px;border-radius:8px;border:0;background:#2f6feb;color:#fff;font-size:15px;cursor:pointer}
+input{width:100%;padding:10px;margin-top:10px;border-radius:8px;border:0;font-size:15px}
+a{color:#7fb2ff}
+</style>
+<div id=l></div><input id=m autofocus placeholder="اكتب هنا واضغط Enter">
+<script>
+var p = new URLSearchParams(location.search).get("p") || "2";
+var l = document.getElementById("l"), m = document.getElementById("m");
+function a(t, c) { var d = document.createElement("p"); if (c) d.className = c;
+  d.textContent = t; l.append(d); d.scrollIntoView(); }
+m.onkeydown = async function (e) {
+  if (e.key != "Enter" || !m.value.trim()) return;
+  var v = m.value.trim(); m.value = ""; a(v, "me");
+  var r = await fetch("/api/v1/projects/" + p + "/proposal/chat",
+    { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: v }) });
+  var j = await r.json();
+  if (!j.done) { a(j.question); return; }
+  a("تم، دي المسودة:");
+  a(j.proposal);
+  var b = document.createElement("button");
+  b.textContent = "اعمل SRS كامل";
+  b.onclick = async function () {
+    b.disabled = true; b.textContent = "بيبني...";
+    var q = await fetch("/api/v1/projects/" + p + "/generate-full-srs", { method: "POST" });
+    var x = await q.json();
+    if (!q.ok) { a("مشكلة: " + (x.detail || q.status)); return; }
+    a("خلص. " + x.modules_count + " موديول، " + x.pages_count + " صفحة، " + x.requirements_count + " متطلب");
+    var link = document.createElement("a");
+    link.href = x.pdf_url; link.target = "_blank"; link.textContent = "افتح الـ PDF";
+    var d = document.createElement("p"); d.append(link); l.append(d);
+  };
+  l.append(b);
+};
+</script>"""
+
+
+@router.get("/proposal", response_class=HTMLResponse)
+def proposal_page():
+    """A one-page chat so the six questions can be answered without Postman."""
+    return HTMLResponse(PAGE)
+
+
+
+@router.post("/api/v1/projects/{project_id}/build-all")
+def build_all(project_id: int, title: str | None = None, db: Session = Depends(get_db)):
+    """One call: proposal -> full SRS -> analysis -> modules -> tasks -> roadmap."""
+    from app.routers.analyzer import analyze_project
+    from app.routers.modules import generate_project_modules
+    from app.routers.roadmap import generate_roadmap
+    from app.routers.tasks import generate_project_tasks
+
+    steps = {}
+    current = "srs"
+    try:
+        srs_out = generate_full_srs_for_project(project_id, title=title, db=db)
+        steps["srs"] = {
+            "srs_id": srs_out.srs_id,
+            "modules": srs_out.modules_count,
+            "pages": srs_out.pages_count,
+            "requirements": srs_out.requirements_count,
+            "pdf_url": srs_out.pdf_url,
+        }
+
+        current = "analysis"
+        analysis = analyze_project(project_id, db=db)
+        steps["analysis"] = {"id": analysis.id, "requirements": len(analysis.requirements)}
+
+        current = "modules"
+        modules = generate_project_modules(project_id, db=db)
+        steps["modules"] = [m.name for m in modules]
+
+        current = "tasks"
+        tasks = generate_project_tasks(project_id, db=db)
+        steps["tasks"] = len(tasks)
+
+        current = "roadmap"
+        roadmap = generate_roadmap(project_id, db=db)
+        steps["roadmap"] = {
+            "roadmap_id": roadmap["roadmap_id"],
+            "total_days": roadmap["total_days"],
+            "milestones": len(roadmap["milestones"]),
+            "conflicts": len(roadmap["conflicts"]),
+        }
+    except Exception as exc:
+        detail = getattr(exc, "detail", None) or str(exc)
+        raise HTTPException(status_code=500, detail="failed at %s: %s" % (current, detail))
+
+    return {"project_id": project_id, "steps": steps}
+import os
+import uuid
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, SRSDocument
+from app.schemas import SRSOut
+from app.services.text_extractor import extract_text
+
+router = APIRouter(prefix="/api/v1/projects", tags=["SRS"])
+
+UPLOAD_DIR = "uploads"
+ALLOWED = {".pdf", ".docx", ".txt"}
+MAX_SIZE = 25 * 1024 * 1024
+
+
+@router.post("/{project_id}/srs", response_model=SRSOut, status_code=201)
+async def upload_srs(project_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in ALLOWED:
+        raise HTTPException(status_code=400, detail="Only PDF, DOCX or TXT files are allowed")
+
+    content = await file.read()
+    if len(content) > MAX_SIZE:
+        raise HTTPException(status_code=413, detail="File is larger than 25MB")
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    saved_name = f"{uuid.uuid4().hex}{ext}"
+    path = os.path.join(UPLOAD_DIR, saved_name)
+    with open(path, "wb") as f:
+        f.write(content)
+
+    doc = SRSDocument(
+        project_id=project_id,
+        file_name=file.filename,
+        file_path=path,
+        file_size=len(content),
+        extracted_text=extract_text(path, ext),
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+    return doc
+
+
+@router.get("/{project_id}/srs/{srs_id}/text")
+def get_srs_text(project_id: int, srs_id: int, db: Session = Depends(get_db)):
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.id == srs_id, SRSDocument.project_id == project_id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="SRS not found")
+    return {"id": doc.id, "characters": len(doc.extracted_text or ""), "text": doc.extracted_text}
+
+
+@router.get("/{project_id}/srs/{srs_id}/preview")
+def preview_srs(project_id: int, srs_id: int, chars: int = 1500, db: Session = Depends(get_db)):
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.id == srs_id, SRSDocument.project_id == project_id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="SRS not found")
+    text = doc.extracted_text or ""
+    chars = max(100, min(chars, 10000))
+    return {
+        "id": doc.id,
+        "file_name": doc.file_name,
+        "file_size": doc.file_size,
+        "version": doc.version,
+        "total_characters": len(text),
+        "preview": text[:chars],
+    }
+
+
+@router.put("/{project_id}/srs/{srs_id}", response_model=SRSOut)
+async def replace_srs(project_id: int, srs_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.id == srs_id, SRSDocument.project_id == project_id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="SRS not found")
+
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in ALLOWED:
+        raise HTTPException(status_code=400, detail="Only PDF, DOCX or TXT files are allowed")
+    content = await file.read()
+    if len(content) > MAX_SIZE:
+        raise HTTPException(status_code=413, detail="File is larger than 25MB")
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    path = os.path.join(UPLOAD_DIR, uuid.uuid4().hex + ext)
+    with open(path, "wb") as f:
+        f.write(content)
+
+    old_path = doc.file_path
+    try:
+        number = float((doc.version or "v1.0").lstrip("v")) + 0.1
+        doc.version = "v" + format(number, ".1f")
+    except ValueError:
+        doc.version = "v1.1"
+    doc.file_name = file.filename
+    doc.file_path = path
+    doc.file_size = len(content)
+    doc.extracted_text = extract_text(path, ext)
+    db.commit()
+    db.refresh(doc)
+
+    if old_path and os.path.exists(old_path):
+        os.remove(old_path)
+    return doc
+
+
+@router.delete("/{project_id}/srs/{srs_id}", status_code=204)
+def delete_srs(project_id: int, srs_id: int, db: Session = Depends(get_db)):
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.id == srs_id, SRSDocument.project_id == project_id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="SRS not found")
+    path = doc.file_path
+    db.delete(doc)
+    db.commit()
+    if path and os.path.exists(path):
+        os.remove(path)
+import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, ProjectAnalysis, SRSDocument
+from app.schemas import AnalysisOut, AnalysisUpdate
+from app.services.analyzer import analyze_with_llm
+
+router = APIRouter(prefix="/api/v1/projects", tags=["AI Analyzer"])
+
+
+@router.post("/{project_id}/analyze", response_model=AnalysisOut, status_code=201)
+def analyze_project(project_id: int, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    srs = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.project_id == project_id)
+        .order_by(SRSDocument.id.desc())
+        .first()
+    )
+    if not srs or not srs.extracted_text:
+        raise HTTPException(status_code=400, detail="Upload an SRS first")
+
+    result = analyze_with_llm(srs.extracted_text)
+    analysis = ProjectAnalysis(
+        project_id=project_id,
+        srs_id=srs.id,
+        summary=result["summary"],
+        requirements=json.dumps(result["requirements"]),
+    )
+    db.add(analysis)
+    db.commit()
+    db.refresh(analysis)
+
+    return AnalysisOut(
+        id=analysis.id,
+        project_id=analysis.project_id,
+        srs_id=analysis.srs_id,
+        summary=analysis.summary,
+        requirements=result["requirements"],
+        created_at=analysis.created_at,
+    )
+
+@router.patch("/{project_id}/analysis", response_model=AnalysisOut)
+def edit_analysis(project_id: int, body: AnalysisUpdate, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    analysis = (
+        db.query(ProjectAnalysis)
+        .filter(ProjectAnalysis.project_id == project_id)
+        .order_by(ProjectAnalysis.id.desc())
+        .first()
+    )
+    if not analysis:
+        raise HTTPException(status_code=404, detail="Run analyze first")
+
+    if body.summary is not None:
+        analysis.summary = body.summary.strip()
+    if body.requirements is not None:
+        cleaned = [r.strip() for r in body.requirements if r.strip()]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="Requirements cannot be empty")
+        analysis.requirements = json.dumps(cleaned)
+    db.commit()
+    db.refresh(analysis)
+
+    return AnalysisOut(
+        id=analysis.id,
+        project_id=analysis.project_id,
+        srs_id=analysis.srs_id,
+        summary=analysis.summary,
+        requirements=json.loads(analysis.requirements or "[]"),
+        created_at=analysis.created_at,
+    )
+import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, ProjectAnalysis, ProjectModule, ProjectTask
+from app.schemas import ModuleCreate, ModuleOut, ModuleUpdate
+from app.services.modules import generate_modules
+
+router = APIRouter(prefix="/api/v1/projects", tags=["AI Modules"])
+
+def to_out(m: ProjectModule) -> ModuleOut:
+    return ModuleOut(
+        id=m.id,
+        name=m.name,
+        description=m.description,
+        priority=m.priority or "Medium",
+        status=m.status or "AI-Generated",
+        requirements=json.loads(m.requirement_mapping or "[]"),
+        depends_on=json.loads(m.depends_on or "[]"),
+        reasoning=m.reasoning,
+    )
+
+
+def get_project_or_404(project_id: int, db: Session) -> Project:
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+@router.post("/{project_id}/modules/generate", response_model=list[ModuleOut], status_code=201)
+def generate_project_modules(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+
+    analysis = (
+        db.query(ProjectAnalysis)
+        .filter(ProjectAnalysis.project_id == project_id)
+        .order_by(ProjectAnalysis.id.desc())
+        .first()
+    )
+    if not analysis:
+        raise HTTPException(status_code=400, detail="Run analyze first")
+
+    items = generate_modules(json.loads(analysis.requirements))
+    if not items:
+        raise HTTPException(status_code=502, detail="AI did not return modules, try again")
+
+    old = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.project_id == project_id)
+        .filter(ProjectModule.status == "AI-Generated")
+        .all()
+    )
+    old_ids = [m.id for m in old]
+    if old_ids:
+        db.query(ProjectTask).filter(ProjectTask.module_id.in_(old_ids)).delete(
+            synchronize_session=False
+        )
+        for m in old:
+            db.delete(m)
+
+    saved = []
+    for item in items:
+        module = ProjectModule(
+            project_id=project_id,
+            analysis_id=analysis.id,
+            name=item["name"],
+            description=item["description"],
+            priority=item["priority"],
+            requirement_mapping=json.dumps(item["requirements"]),
+            depends_on=json.dumps(item["depends_on"]),
+            status="AI-Generated",
+            reasoning=item["reasoning"],
+        )
+        db.add(module)
+        saved.append(module)
+    db.commit()
+    for module in saved:
+        db.refresh(module)
+
+    return [to_out(m) for m in saved]
+
+
+@router.get("/{project_id}/modules", response_model=list[ModuleOut])
+def list_project_modules(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    rows = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.project_id == project_id)
+        .order_by(ProjectModule.id)
+        .all()
+    )
+    return [to_out(m) for m in rows]
+
+PRIORITIES = {"high": "High", "medium": "Medium", "low": "Low"}
+
+
+def get_module_or_404(project_id: int, module_id: int, db: Session) -> ProjectModule:
+    get_project_or_404(project_id, db)
+    module = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.id == module_id, ProjectModule.project_id == project_id)
+        .first()
+    )
+    if not module:
+        raise HTTPException(status_code=404, detail="Module not found")
+    return module
+
+
+def ensure_unique_name(db: Session, project_id: int, name: str, exclude_id: int | None = None):
+    query = db.query(ProjectModule).filter(
+        ProjectModule.project_id == project_id,
+        ProjectModule.status != "Rejected",
+    )
+    for m in query.all():
+        if m.id != exclude_id and m.name.strip().lower() == name.strip().lower():
+            raise HTTPException(status_code=409, detail="Module name already exists")
+
+
+def clean_priority(value: str) -> str:
+    result = PRIORITIES.get(value.strip().lower())
+    if not result:
+        raise HTTPException(status_code=400, detail="Priority must be High, Medium or Low")
+    return result
+
+
+@router.post("/{project_id}/modules", response_model=ModuleOut, status_code=201)
+def add_module(project_id: int, body: ModuleCreate, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name is required")
+    ensure_unique_name(db, project_id, name)
+
+    analysis = (
+        db.query(ProjectAnalysis)
+        .filter(ProjectAnalysis.project_id == project_id)
+        .order_by(ProjectAnalysis.id.desc())
+        .first()
+    )
+    if not analysis:
+        raise HTTPException(status_code=400, detail="Run analyze first")
+
+    module = ProjectModule(
+        project_id=project_id,
+        analysis_id=analysis.id,
+        name=name,
+        description=body.description,
+        priority=clean_priority(body.priority),
+        requirement_mapping="[]",
+        depends_on="[]",
+        status="Accepted",
+        reasoning="Added manually",
+    )
+    db.add(module)
+    db.commit()
+    db.refresh(module)
+    return to_out(module)
+
+
+@router.patch("/{project_id}/modules/{module_id}", response_model=ModuleOut)
+def edit_module(project_id: int, module_id: int, body: ModuleUpdate, db: Session = Depends(get_db)):
+    module = get_module_or_404(project_id, module_id, db)
+
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Name cannot be empty")
+        ensure_unique_name(db, project_id, name, exclude_id=module.id)
+        module.name = name
+    if body.description is not None:
+        module.description = body.description
+    if body.priority is not None:
+        module.priority = clean_priority(body.priority)
+
+    if module.status == "AI-Generated":
+        module.status = "Edited"
+    db.commit()
+    db.refresh(module)
+    return to_out(module)
+
+
+@router.post("/{project_id}/modules/{module_id}/accept", response_model=ModuleOut)
+def accept_module(project_id: int, module_id: int, db: Session = Depends(get_db)):
+    module = get_module_or_404(project_id, module_id, db)
+    module.status = "Accepted"
+    db.commit()
+    db.refresh(module)
+    return to_out(module)
+
+
+@router.post("/{project_id}/modules/{module_id}/reject", response_model=ModuleOut)
+def reject_module(project_id: int, module_id: int, db: Session = Depends(get_db)):
+    module = get_module_or_404(project_id, module_id, db)
+    module.status = "Rejected"
+    db.commit()
+    db.refresh(module)
+    return to_out(module)
+
+
+@router.delete("/{project_id}/modules/{module_id}", status_code=204)
+def delete_module(project_id: int, module_id: int, db: Session = Depends(get_db)):
+    module = get_module_or_404(project_id, module_id, db)
+    db.query(ProjectTask).filter(ProjectTask.module_id == module.id).delete(
+        synchronize_session=False
+    )
+    db.delete(module)
+    db.commit()import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, ProjectModule, ProjectTask
+from app.schemas import TaskCreate, TaskOut, TaskUpdate
+from app.services.idea import normalize_roles
+from app.services.tasks import generate_tasks
+
+router = APIRouter(prefix="/api/v1/projects", tags=["AI Tasks"])
+
+PRIORITIES = {"high": "High", "medium": "Medium", "low": "Low"}
+
+
+def to_out(task: ProjectTask) -> TaskOut:
+    return TaskOut(
+        id=task.id,
+        module_id=task.module_id,
+        title=task.title,
+        description=task.description,
+        estimate_hours=task.estimate_hours,
+        priority=task.priority or "Medium",
+        status=task.status or "AI-Generated",
+        depends_on=json.loads(task.depends_on or "[]"),
+        role=task.role,
+    )
+
+
+def get_project_or_404(project_id: int, db: Session) -> Project:
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+def project_roles(project: Project) -> list[dict]:
+    """The team's roles for this project, or the default five when none are set."""
+    raw = project.team_roles
+    try:
+        stored = json.loads(raw) if raw else None
+    except Exception:
+        stored = None
+    return normalize_roles(stored)
+
+
+def get_task_or_404(project_id: int, task_id: int, db: Session) -> ProjectTask:
+    get_project_or_404(project_id, db)
+    task = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.id == task_id, ProjectTask.project_id == project_id)
+        .first()
+    )
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
+def clean_priority(value: str) -> str:
+    result = PRIORITIES.get(value.strip().lower())
+    if not result:
+        raise HTTPException(status_code=400, detail="Priority must be High, Medium or Low")
+    return result
+
+
+def has_cycle(graph: dict, start: str) -> bool:
+    stack = list(graph.get(start, []))
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if node == start:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(graph.get(node, []))
+    return False
+
+
+def check_dependencies(db: Session, project_id: int, title: str, deps: list[str], exclude_id: int | None = None):
+    others = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.project_id == project_id, ProjectTask.status != "Rejected")
+        .all()
+    )
+    graph = {}
+    for t in others:
+        if t.id != exclude_id:
+            graph[t.title] = json.loads(t.depends_on or "[]")
+    if title in graph:
+        raise HTTPException(status_code=409, detail="Task title already exists")
+    for d in deps:
+        if d == title or d not in graph:
+            raise HTTPException(status_code=400, detail="Unknown dependency: " + d)
+    graph[title] = deps
+    if has_cycle(graph, title):
+        raise HTTPException(status_code=400, detail="Circular dependency")
+
+
+@router.post("/{project_id}/tasks/generate", response_model=list[TaskOut], status_code=201)
+def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
+    project = get_project_or_404(project_id, db)
+
+    modules = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.project_id == project_id)
+        .filter(ProjectModule.status != "Rejected")
+        .all()
+    )
+    if not modules:
+        raise HTTPException(status_code=400, detail="Generate modules first")
+
+    roles = project_roles(project)
+    items = generate_tasks(
+        [
+            {"id": m.id, "name": m.name, "description": m.description, "priority": m.priority}
+            for m in modules
+        ],
+        roles=roles,
+    )
+    if not items:
+        raise HTTPException(status_code=502, detail="AI did not return tasks, try again")
+
+    titles = {i["title"] for i in items}
+    graph = {}
+    for i in items:
+        i["depends_on"] = [d for d in i["depends_on"] if d in titles and d != i["title"]]
+        graph[i["title"]] = i["depends_on"]
+    for i in items:
+        if has_cycle(graph, i["title"]):
+            i["depends_on"] = []
+            graph[i["title"]] = []
+
+    db.query(ProjectTask).filter(
+        ProjectTask.project_id == project_id,
+        ProjectTask.status == "AI-Generated",
+    ).delete(synchronize_session=False)
+
+    saved = []
+    for item in items:
+        task = ProjectTask(
+            project_id=project_id,
+            module_id=item["module_id"],
+            title=item["title"],
+            description=item["description"],
+            estimate_hours=item["estimate_hours"],
+            priority=item["priority"],
+            status="AI-Generated",
+            depends_on=json.dumps(item["depends_on"]),
+            role=item.get("role_key") or None,
+        )
+        db.add(task)
+        saved.append(task)
+    db.commit()
+    for task in saved:
+        db.refresh(task)
+    return [to_out(t) for t in saved]
+
+
+@router.get("/{project_id}/tasks", response_model=list[TaskOut])
+def list_project_tasks(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    tasks = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.project_id == project_id)
+        .order_by(ProjectTask.id)
+        .all()
+    )
+    return [to_out(t) for t in tasks]
+
+
+@router.post("/{project_id}/tasks", response_model=TaskOut, status_code=201)
+def add_task(project_id: int, body: TaskCreate, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    module = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.id == body.module_id, ProjectModule.project_id == project_id)
+        .first()
+    )
+    if not module or module.status == "Rejected":
+        raise HTTPException(status_code=400, detail="Module not found or rejected")
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title is required")
+    check_dependencies(db, project_id, title, body.depends_on)
+    check_hours(body.estimate_hours)
+
+    task = ProjectTask(
+        project_id=project_id,
+        module_id=body.module_id,
+        title=title,
+        description=body.description,
+        estimate_hours=body.estimate_hours,
+        priority=clean_priority(body.priority),
+        status="Accepted",
+        depends_on=json.dumps(body.depends_on),
+        role=body.role,
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return to_out(task)
+
+
+@router.patch("/{project_id}/tasks/{task_id}", response_model=TaskOut)
+def edit_task(project_id: int, task_id: int, body: TaskUpdate, db: Session = Depends(get_db)):
+    task = get_task_or_404(project_id, task_id, db)
+
+    new_title = task.title
+    if body.title is not None:
+        new_title = body.title.strip()
+        if not new_title:
+            raise HTTPException(status_code=400, detail="Title cannot be empty")
+    new_deps = body.depends_on if body.depends_on is not None else json.loads(task.depends_on or "[]")
+    if body.title is not None or body.depends_on is not None:
+        check_dependencies(db, project_id, new_title, new_deps, exclude_id=task.id)
+
+    task.title = new_title
+    task.depends_on = json.dumps(new_deps)
+    if body.description is not None:
+        task.description = body.description
+    if body.estimate_hours is not None:
+        check_hours(body.estimate_hours)
+        task.estimate_hours = body.estimate_hours
+    if body.priority is not None:
+        task.priority = clean_priority(body.priority)
+    if body.role is not None:
+        task.role = body.role
+    if task.status == "AI-Generated":
+        task.status = "Edited"
+    db.commit()
+    db.refresh(task)
+    return to_out(task)
+
+
+@router.post("/{project_id}/tasks/{task_id}/accept", response_model=TaskOut)
+def accept_task(project_id: int, task_id: int, db: Session = Depends(get_db)):
+    task = get_task_or_404(project_id, task_id, db)
+    task.status = "Accepted"
+    db.commit()
+    db.refresh(task)
+    return to_out(task)
+
+
+@router.post("/{project_id}/tasks/{task_id}/reject", response_model=TaskOut)
+def reject_task(project_id: int, task_id: int, db: Session = Depends(get_db)):
+    task = get_task_or_404(project_id, task_id, db)
+    task.status = "Rejected"
+    db.commit()
+    db.refresh(task)
+    return to_out(task)
+
+
+@router.delete("/{project_id}/tasks/{task_id}", status_code=204)
+def delete_task(project_id: int, task_id: int, db: Session = Depends(get_db)):
+    task = get_task_or_404(project_id, task_id, db)
+    db.delete(task)
+    db.commit()
+
+
+@router.post("/{project_id}/modules/{module_id}/tasks/regenerate", response_model=list[TaskOut], status_code=201)
+def regenerate_module_tasks(project_id: int, module_id: int, db: Session = Depends(get_db)):
+    project = get_project_or_404(project_id, db)
+    module = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.id == module_id, ProjectModule.project_id == project_id)
+        .first()
+    )
+    if not module or module.status == "Rejected":
+        raise HTTPException(status_code=404, detail="Module not found or rejected")
+
+    roles = project_roles(project)
+    items = generate_tasks(
+        [{"id": module.id, "name": module.name, "description": module.description, "priority": module.priority}],
+        roles=roles,
+    )
+    items = [i for i in items if i["module_id"] == module_id]
+    if not items:
+        raise HTTPException(status_code=502, detail="AI did not return tasks, try again")
+
+    kept = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.project_id == project_id)
+        .filter(~((ProjectTask.module_id == module_id) & (ProjectTask.status == "AI-Generated")))
+        .all()
+    )
+    taken = {t.title for t in kept}
+    items = [i for i in items if i["title"] not in taken]
+
+    titles = {i["title"] for i in items}
+    graph = {}
+    for i in items:
+        i["depends_on"] = [d for d in i["depends_on"] if d in titles and d != i["title"]]
+        graph[i["title"]] = i["depends_on"]
+    for i in items:
+        if has_cycle(graph, i["title"]):
+            i["depends_on"] = []
+            graph[i["title"]] = []
+
+    db.query(ProjectTask).filter(
+        ProjectTask.project_id == project_id,
+        ProjectTask.module_id == module_id,
+        ProjectTask.status == "AI-Generated",
+    ).delete(synchronize_session=False)
+
+    saved = []
+    for item in items:
+        task = ProjectTask(
+            project_id=project_id,
+            module_id=module_id,
+            title=item["title"],
+            description=item["description"],
+            estimate_hours=item["estimate_hours"],
+            priority=item["priority"],
+            status="AI-Generated",
+            depends_on=json.dumps(item["depends_on"]),
+            role=item.get("role_key") or None,
+        )
+        db.add(task)
+        saved.append(task)
+    db.commit()
+
+    everything = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    live = {t.title for t in everything}
+    for t in everything:
+        deps = json.loads(t.depends_on or "[]")
+        fixed = [d for d in deps if d in live]
+        if fixed != deps:
+            t.depends_on = json.dumps(fixed)
+    db.commit()
+
+    for task in saved:
+        db.refresh(task)
+    return [to_out(t) for t in saved]
+
+
+def check_hours(value):
+    if value is None:
+        return
+    try:
+        hours = int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Estimate hours must be a number")
+    if hours < 1 or hours > 40:
+        raise HTTPException(status_code=400, detail="Estimate hours must be between 1 and 40")
+import json
+from datetime import date
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, ProjectTask, RoadmapOverride
+from app.schemas import RoadmapOut, RoadmapTaskUpdate
+from app.services.roadmap import build_roadmap, enrich
+from app.services.roadmap_pdf import build_roadmap_pdf
+
+router = APIRouter(prefix="/api/v1/projects", tags=["Roadmap"])
+
+
+def build_data(project_id: int, start_date, deadline, db: Session):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    rows = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    if not rows:
+        raise HTTPException(status_code=400, detail="Generate tasks first")
+
+    tasks = [
+        {
+            "task_id": r.id,
+            "module_id": r.module_id,
+            "title": r.title,
+            "estimate_hours": r.estimate_hours or 0,
+            "depends_on": json.loads(r.depends_on or "[]"),
+        }
+        for r in rows
+    ]
+    roles = {t.id: (t.role or "Unassigned") for t in rows}
+    data = enrich(level_by_role(build_roadmap(tasks), roles), start_date)
+
+    warning = None
+    if deadline and data["finish_date"] and data["finish_date"] > deadline:
+        late = (data["finish_date"] - deadline).days
+        warning = f"Project finishes {late} days after the deadline"
+    data["warning"] = warning
+
+    overrides = {
+        o.task_id: o
+        for o in db.query(RoadmapOverride)
+        .filter(RoadmapOverride.project_id == project_id)
+        .all()
+    }
+    for item in data["items"]:
+        o = overrides.get(item["task_id"])
+        if not o:
+            continue
+        if o.start_date:
+            item["start_date"] = date.fromisoformat(o.start_date)
+        if o.end_date:
+            item["end_date"] = date.fromisoformat(o.end_date)
+        item["manual"] = True
+
+    return project, data
+
+
+@router.get("/{project_id}/roadmap", response_model=RoadmapOut)
+def get_roadmap(
+    project_id: int,
+    start_date: date | None = None,
+    deadline: date | None = None,
+    db: Session = Depends(get_db),
+):
+    _, data = build_data(project_id, start_date or date.today(), deadline, db)
+    return data
+
+
+@router.patch("/{project_id}/roadmap/tasks/{task_id}")
+def update_task_dates(
+    project_id: int,
+    task_id: int,
+    payload: RoadmapTaskUpdate,
+    db: Session = Depends(get_db),
+):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    task = (
+        db.query(ProjectTask)
+        .filter(ProjectTask.id == task_id, ProjectTask.project_id == project_id)
+        .first()
+    )
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    override = (
+        db.query(RoadmapOverride)
+        .filter(
+            RoadmapOverride.project_id == project_id,
+            RoadmapOverride.task_id == task_id,
+        )
+        .first()
+    )
+    if not override:
+        override = RoadmapOverride(project_id=project_id, task_id=task_id)
+        db.add(override)
+
+    if payload.start_date:
+        override.start_date = payload.start_date
+    if payload.end_date:
+        override.end_date = payload.end_date
+    db.commit()
+    db.refresh(override)
+
+    return {
+        "task_id": task_id,
+        "start_date": override.start_date,
+        "end_date": override.end_date,
+        "manual": True,
+    }
+
+
+@router.delete("/{project_id}/roadmap/tasks/{task_id}")
+def reset_task_dates(project_id: int, task_id: int, db: Session = Depends(get_db)):
+    db.query(RoadmapOverride).filter(
+        RoadmapOverride.project_id == project_id,
+        RoadmapOverride.task_id == task_id,
+    ).delete()
+    db.commit()
+    return {"task_id": task_id, "manual": False}
+
+
+@router.get("/{project_id}/roadmap/export")
+def export_roadmap(
+    project_id: int,
+    start_date: date | None = None,
+    deadline: date | None = None,
+    db: Session = Depends(get_db),
+):
+    project, data = build_data(project_id, start_date, deadline, db)
+    name = getattr(project, "name", None) or getattr(project, "title", None) or f"Project {project_id}"
+    pdf = build_roadmap_pdf(data, name)
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="roadmap_project_{project_id}.pdf"'
+        },
+    )
+
+from datetime import datetime as _dt
+from app.models import ProjectModule as _PM, Roadmap as _RM, RoadmapMilestone as _MS
+from app.services.roadmap_plan import detect_conflicts, build_milestones, level_by_role
+
+
+def _generate_plan(project_id: int, start, dl, db):
+    project, data = build_data(project_id, start, dl, db)
+    roles = {t.id: t.role for t in db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()}
+    names = {m.id: m.name for m in db.query(_PM).filter(_PM.project_id == project_id).all()}
+    conflicts = detect_conflicts(data["items"], roles, dl, start)
+    milestones = build_milestones(data["items"], names, start)
+    return project, data, conflicts, milestones
+
+
+@router.post("/{project_id}/roadmap/generate")
+def generate_roadmap(
+    project_id: int,
+    start_date: date | None = None,
+    deadline: date | None = None,
+    db: Session = Depends(get_db),
+):
+    project, data = build_data(project_id, start_date, deadline, db)
+    start = start_date or (project.start_date.date() if project.start_date else date.today())
+    dl = deadline or (project.deadline.date() if project.deadline else None)
+    project, data, conflicts, milestones = _generate_plan(project_id, start, dl, db)
+    rm = _RM(
+        project_id=project_id,
+        start_date=_dt.combine(start, _dt.min.time()),
+        end_date=_dt.combine(data["finish_date"], _dt.min.time()) if data["finish_date"] else None,
+        estimated_duration=data["total_days"],
+        status="Generated",
+    )
+    db.add(rm)
+    db.commit()
+    db.refresh(rm)
+    saved = []
+    for m in milestones:
+        row = _MS(roadmap_id=rm.id, name=m["name"], due_date=_dt.combine(m["due_date"], _dt.min.time()) if m["due_date"] else None, status="Pending")
+        db.add(row)
+        saved.append(row)
+    db.commit()
+    for row in saved:
+        db.refresh(row)
+    return {
+        "roadmap_id": rm.id,
+        "start_date": rm.start_date,
+        "end_date": rm.end_date,
+        "total_days": data["total_days"],
+        "critical_path": [i["task_id"] for i in data["items"] if i.get("is_critical")],
+        "schedule": data["items"],
+        "milestones": [{"id": r.id, "name": r.name, "due_date": r.due_date, "status": r.status} for r in saved],
+        "conflicts": conflicts,
+    }
+
+
+@router.get("/{project_id}/roadmap/saved")
+def get_saved_roadmap(project_id: int, db: Session = Depends(get_db)):
+    rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
+    if not rm:
+        raise HTTPException(status_code=404, detail="No roadmap generated yet")
+    rows = db.query(_MS).filter(_MS.roadmap_id == rm.id).order_by(_MS.due_date).all()
+    return {
+        "roadmap_id": rm.id,
+        "start_date": rm.start_date,
+        "end_date": rm.end_date,
+        "estimated_duration": rm.estimated_duration,
+        "status": rm.status,
+        "milestones": [{"id": r.id, "name": r.name, "due_date": r.due_date, "status": r.status} for r in rows],
+    }
+
+
+def _add_ms(project_id, payload, db):
+    rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
+    if not rm:
+        raise HTTPException(status_code=400, detail="Generate a roadmap first")
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Milestone name is required")
+    due = payload.get("due_date")
+    row = _MS(roadmap_id=rm.id, name=name, due_date=_dt.fromisoformat(due) if due else None, status=payload.get("status") or "Pending")
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "name": row.name, "due_date": row.due_date, "status": row.status}
+
+
+@router.post("/{project_id}/roadmap/milestones", status_code=201)
+def add_milestone(project_id: int, payload: dict, db: Session = Depends(get_db)):
+    return _add_ms(project_id, payload, db)
+
+
+@router.patch("/{project_id}/roadmap/milestones/{milestone_id}")
+def update_milestone(project_id: int, milestone_id: int, payload: dict, db: Session = Depends(get_db)):
+    row = db.query(_MS).filter(_MS.id == milestone_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Milestone not found")
+    if payload.get("name"):
+        row.name = payload["name"]
+    if payload.get("due_date"):
+        row.due_date = _dt.fromisoformat(payload["due_date"])
+    if payload.get("status"):
+        row.status = payload["status"]
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "name": row.name, "due_date": row.due_date, "status": row.status}
+
+
+@router.delete("/{project_id}/roadmap/milestones/{milestone_id}")
+def delete_milestone(project_id: int, milestone_id: int, db: Session = Depends(get_db)):
+    n = db.query(_MS).filter(_MS.id == milestone_id).delete()
+    db.commit()
+    return {"deleted": bool(n)}
+import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import (
+    Project,
+    ProjectAnalysis,
+    ProjectModule,
+    ProjectTask,
+    ChatSession,
+    ChatMessage,
+)
+from app.schemas import ChatIn, ChatOut
+from app.services.chat import answer_question
+from app.services.rag import rebuild_chunks, retrieve
+from app.models import ProjectInsight
+from app.services.codebase import build_codebase_block, check_answer_imports
+
+router = APIRouter(prefix="/api/v1/projects", tags=["AI Chat"])
+
+
+def get_project_or_404(project_id: int, db: Session) -> Project:
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+def build_context(db: Session, project_id: int) -> str:
+    parts = []
+
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if project:
+        line = "PROJECT: " + str(project.title)
+        if project.project_type:
+            line += " | type: " + str(project.project_type)
+        parts.append(line)
+
+    analysis = (
+        db.query(ProjectAnalysis)
+        .filter(ProjectAnalysis.project_id == project_id)
+        .first()
+    )
+    if analysis:
+        summary = getattr(analysis, "summary", None)
+        if summary:
+            parts.append("PROJECT SUMMARY:\n" + str(summary))
+        raw = getattr(analysis, "requirements", None) or getattr(analysis, "requirements_json", None)
+        if raw:
+            try:
+                items = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:
+                items = [raw]
+            parts.append("REQUIREMENTS:\n" + "\n".join("- " + str(i) for i in items))
+
+    insight = (
+        db.query(ProjectInsight)
+        .filter(ProjectInsight.project_id == project_id)
+        .first()
+    )
+    if insight and insight.technologies:
+        techs = insight.technologies
+        try:
+            techs = json.loads(techs)
+        except Exception:
+            pass
+        if isinstance(techs, list):
+            techs = ", ".join(str(t) for t in techs)
+        parts.append("PROJECT STACK:\n" + str(techs))
+
+    modules = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.project_id == project_id)
+        .order_by(ProjectModule.id)
+        .all()
+    )
+    if modules:
+        lines = []
+        for m in modules:
+            lines.append(f"- {m.name} | priority: {m.priority} | {m.description}")
+        parts.append("MODULES:\n" + "\n".join(lines))
+
+    tasks = (
+        db.query(ProjectTask)
+        .join(ProjectModule, ProjectTask.module_id == ProjectModule.id)
+        .filter(ProjectModule.project_id == project_id)
+        .order_by(ProjectTask.id)
+        .all()
+    )
+    if tasks:
+        lines = []
+        for t in tasks:
+            lines.append(f"- {t.title} | {getattr(t, 'estimate_hours', 0)}h | {getattr(t, 'priority', 'Medium')} | {t.description}")
+        parts.append("TASKS:\n" + "\n".join(lines))
+
+    if not parts:
+        return "(no analysis, modules or tasks for this project yet)"
+    return "\n\n".join(parts)
+
+
+@router.post("/{project_id}/srs/chunks")
+def build_srs_chunks(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    count = rebuild_chunks(db, project_id)
+    if count == 0:
+        raise HTTPException(status_code=400, detail="No SRS text found for this project")
+    return {"chunks": count}
+
+
+@router.post("/{project_id}/chat", response_model=ChatOut)
+def chat(project_id: int, payload: ChatIn, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+
+    session = None
+    if payload.session_id is not None:
+        session = (
+            db.query(ChatSession)
+            .filter(
+                ChatSession.id == payload.session_id,
+                ChatSession.project_id == project_id,
+            )
+            .first()
+        )
+        if not session:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+
+    if session is None:
+        session = ChatSession(project_id=project_id, title=payload.question[:60])
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+
+    history = [
+        {"role": m.role, "content": m.content}
+        for m in db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session.id)
+        .order_by(ChatMessage.id)
+        .all()
+    ]
+
+    context = build_context(db, project_id)
+    try:
+        from app.routers.roadmap import build_data
+        _, rm = build_data(project_id, None, None, db)
+        if rm and rm.get("total_days"):
+            context += "\n\nROADMAP (computed): total %s days, finish %s." % (rm.get("total_days"), rm.get("finish_date"))
+            crit = [t.get("title") for t in (rm.get("items") or []) if t.get("is_critical")]
+            if crit:
+                context += " Critical path tasks: " + "; ".join(crit) + "."
+            items = rm.get("items") or []
+            if items:
+                context += " Schedule: " + "; ".join("%s (days %s-%s)" % (t.get("title"), t.get("start_day"), t.get("end_day")) for t in items[:12]) + "."
+    except Exception:
+        pass
+
+    code_block = build_codebase_block(payload.question)
+    if code_block:
+        context = context + "\n\n" + code_block
+
+    excerpts = retrieve(db, project_id, payload.question, 5)
+    if excerpts:
+        joined = "\n\n".join(
+            f"[SRS {i + 1}] {e['content']}" for i, e in enumerate(excerpts)
+        )
+        context = context + "\n\nSRS EXCERPTS:\n" + joined
+
+    guide = (
+        "HOW TO ANSWER v3:\n"
+        "- You are this project's senior engineer, pairing with its owner.\n"
+        "- Reply in the language the user asked in; keep technical terms in English.\n"
+        "- Stay on the stack above. If none is listed, use FastAPI + SQLAlchemy + SQLite + JWT and say so in one line.\n"
+        "- Never stop at 'the project data does not contain this'. The SRS gives the rules; the implementation is your job.\n"
+        "- The project already has code. For a file that already exists, print ONLY the lines to add or change and where they go. Never print a full replacement for an existing file.\n"
+        "- The PROJECT CODEBASE block above is the real code. Reuse its real file paths, class names and helpers; never invent a module, table or helper that is not there.\n"
+        "- Never redeclare engine, Base, SessionLocal, get_db, the FastAPI app, or a model that already exists. Import them.\n"
+        "- Secrets (SECRET_KEY, API keys, DB URL) come from app/config.py or os.environ, never hardcoded.\n"
+        "- Production-ready only: hash passwords with passlib bcrypt, real JWTs with python-jose carrying exp, a separate refresh token with its own exp, no mock or placeholder tokens, no chained assignments like a = b = expr.\n"
+        "- New files follow app/main.py, app/models.py, app/schemas.py, app/routers/<name>.py, app/services/<name>.py, app/database.py.\n"
+        "- The code must run exactly as printed: every import spelled right and actually used, nothing used that you did not import or define. If you call a helper from another module, print that module's code too.\n"
+        "- Before importing a class or function from a project file, check the PROJECT CODEBASE block that it is really defined there. If it is not, print the code that adds it.\n"
+        "- Honour every field of the request and every rule above. Never silently drop rememberMe, exp or the refresh token.\n"
+        "- Name the pip install line for anything missing.\n"
+        "- When the question maps to one of the TASKS or MODULES above, name it and keep to its scope.\n"
+        "- Code first, then at most three lines of explanation.\n"
+    )
+    answer = answer_question(payload.question, guide + context, history)
+    warnings = check_answer_imports(answer)
+    if warnings:
+        answer = answer + "\n\n" + warnings
+
+
+    def _label(e):
+        text = " ".join(e["content"].split())
+        cut = text.find(". ")
+        if 0 < cut < 120:
+            text = text[cut + 2:]
+        return text[:90].strip() + "..."
+
+    sources = [f"SRS {i + 1}" for i, e in enumerate(excerpts)]
+
+    db.add(ChatMessage(session_id=session.id, role="user", content=payload.question))
+    db.add(ChatMessage(session_id=session.id, role="assistant", content=answer))
+    db.commit()
+
+    return ChatOut(session_id=session.id, answer=answer, sources=sources)
+
+
+@router.get("/{project_id}/chat/sessions")
+def list_sessions(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    sessions = (
+        db.query(ChatSession)
+        .filter(ChatSession.project_id == project_id)
+        .order_by(ChatSession.id.desc())
+        .all()
+    )
+    return [{"id": s.id, "title": s.title, "created_at": s.created_at} for s in sessions]
+
+
+@router.get("/{project_id}/chat/sessions/{session_id}")
+def session_messages(project_id: int, session_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    session = (
+        db.query(ChatSession)
+        .filter(ChatSession.id == session_id, ChatSession.project_id == project_id)
+        .first()
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    messages = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.id)
+        .all()
+    )
+    return [
+        {"id": m.id, "role": m.role, "content": m.content, "created_at": m.created_at}
+        for m in messages
+    ]
+
+
+@router.delete("/{project_id}/chat/sessions/{session_id}")
+def delete_session(project_id: int, session_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    session = (
+        db.query(ChatSession)
+        .filter(ChatSession.id == session_id, ChatSession.project_id == project_id)
+        .first()
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
+    db.delete(session)
+    db.commit()
+    return {"deleted": True}
+
+
+@router.get("/{project_id}/chat/suggestions")
+def chat_suggestions(project_id: int, db: Session = Depends(get_db)):
+    get_project_or_404(project_id, db)
+    modules = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.project_id == project_id, ProjectModule.status != "Rejected")
+        .order_by(ProjectModule.id)
+        .all()
+    )
+    suggestions = [
+        "What are the modules in this project?",
+        "What are the highest priority tasks?",
+        "How long will the project take?",
+        "What are the main risks or ambiguities in the SRS?",
+    ]
+    for m in modules[:3]:
+        suggestions.append("Explain the " + m.name + " module and its tasks")
+    return {"suggestions": suggestions}
+
+@router.post("/{project_id}/chat/regenerate", response_model=ChatOut)
+def regenerate(project_id: int, payload: dict, db: Session = Depends(get_db)):
+    session_id = payload.get("session_id")
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    msgs = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.id.desc())
+        .all()
+    )
+    if not msgs:
+        raise HTTPException(status_code=400, detail="Nothing to regenerate")
+    last_user = None
+    for m in msgs:
+        if m.role == "user":
+            last_user = m
+            break
+    if not last_user:
+        raise HTTPException(status_code=400, detail="No user message found")
+    question = last_user.content
+    db.query(ChatMessage).filter(
+        ChatMessage.session_id == session_id,
+        ChatMessage.id >= last_user.id,
+    ).delete(synchronize_session=False)
+    db.commit()
+    return chat(project_id, ChatIn(question=question, session_id=session_id), db)
+import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, ProjectMeeting, ProjectModule, ProjectTask
+from app.schemas import MeetingIn, MeetingOut
+from app.services.meeting import summarize_meeting
+
+router = APIRouter(prefix="/api/v1/projects", tags=["Meeting Summary"])
+
+
+def to_out(m: ProjectMeeting) -> MeetingOut:
+    clean = []
+    for a in json.loads(m.action_items or "[]"):
+        if isinstance(a, dict):
+            clean.append({
+                "description": str(a.get("description") or "").strip(),
+                "assignee": str(a.get("assignee") or "").strip(),
+                "deadline": str(a.get("deadline") or "").strip(),
+                "status": str(a.get("status") or "Pending"),
+            })
+        else:
+            clean.append({"description": str(a).strip(), "assignee": "", "deadline": "", "status": "Pending"})
+    return MeetingOut(
+        id=m.id,
+        title=m.title,
+        meeting_date=m.meeting_date,
+        participants=json.loads(m.participants or "[]"),
+        summary=m.summary,
+        key_points=json.loads(m.key_points or "[]"),
+        decisions=json.loads(m.decisions or "[]"),
+        action_items=clean,
+        created_at=m.created_at,
+    )
+
+
+@router.post("/{project_id}/meetings", response_model=MeetingOut, status_code=201)
+def create_meeting(project_id: int, body: MeetingIn, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if not body.notes.strip():
+        raise HTTPException(status_code=400, detail="Notes are empty")
+
+    result = summarize_meeting(body.notes)
+    meeting = ProjectMeeting(
+        project_id=project_id,
+        title=(body.title or "").strip() or None,
+        meeting_date=body.meeting_date,
+        participants=json.dumps(body.participants or []),
+        notes=body.notes,
+        key_points=json.dumps(result.get("key_points", [])),
+        summary=result["summary"],
+        decisions=json.dumps(result["decisions"]),
+        action_items=json.dumps(result["action_items"]),
+    )
+    db.add(meeting)
+    db.commit()
+    db.refresh(meeting)
+    return to_out(meeting)
+
+
+@router.get("/{project_id}/meetings", response_model=list[MeetingOut])
+def list_meetings(project_id: int, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    rows = (
+        db.query(ProjectMeeting)
+        .filter(ProjectMeeting.project_id == project_id)
+        .order_by(ProjectMeeting.id.desc())
+        .all()
+    )
+    return [to_out(m) for m in rows]
+
+
+
+@router.get("/{project_id}/meetings/search", response_model=list[MeetingOut])
+def search_meetings(project_id: int, q: str, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    term = q.strip().lower()
+    if not term:
+        raise HTTPException(status_code=400, detail="Query is empty")
+    rows = (
+        db.query(ProjectMeeting)
+        .filter(ProjectMeeting.project_id == project_id)
+        .order_by(ProjectMeeting.id.desc())
+        .all()
+    )
+    found = []
+    for m in rows:
+        text = " ".join(
+            [m.notes or "", m.summary or "", m.decisions or "", m.action_items or ""]
+        ).lower()
+        if term in text:
+            found.append(to_out(m))
+    return found
+
+
+@router.get("/{project_id}/meetings/{meeting_id}", response_model=MeetingOut)
+def get_meeting(project_id: int, meeting_id: int, db: Session = Depends(get_db)):
+    m = (
+        db.query(ProjectMeeting)
+        .filter(ProjectMeeting.id == meeting_id, ProjectMeeting.project_id == project_id)
+        .first()
+    )
+    if not m:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    return to_out(m)
+
+
+STOP = {"the","a","an","to","for","and","of","in","on","by","with","from","is","be","will","should","need","needs","must","this","that","next"}
+def _words(text):
+    clean = "".join(c.lower() if c.isalnum() else " " for c in (text or ""))
+    return {w for w in clean.split() if len(w) > 2 and w not in STOP}
+def _pick_module(text, modules):
+    tw = _words(text)
+    best, best_score = modules[0], -1
+    for mod in modules:
+        mw = _words(getattr(mod, "name", "") + " " + getattr(mod, "description", ""))
+        score = len(tw & mw)
+        if score > best_score:
+            best, best_score = mod, score
+    return best
+def _estimate_hours(text):
+    n = len(_words(text))
+    if n <= 4:
+        return 3
+    if n <= 9:
+        return 4
+    return 6
+@router.post("/{project_id}/meetings/{meeting_id}/action-items/to-tasks", status_code=201)
+def action_items_to_tasks(
+    project_id: int,
+    meeting_id: int,
+    module_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    m = (
+        db.query(ProjectMeeting)
+        .filter(ProjectMeeting.id == meeting_id, ProjectMeeting.project_id == project_id)
+        .first()
+    )
+    if not m:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    items = json.loads(m.action_items or "[]")
+    if not items:
+        raise HTTPException(status_code=400, detail="No action items in this meeting")
+    modules = (
+        db.query(ProjectModule)
+        .filter(ProjectModule.project_id == project_id)
+        .order_by(ProjectModule.id)
+        .all()
+    )
+    if not modules:
+        raise HTTPException(status_code=400, detail="No module found. Generate modules first")
+    fixed = None
+    if module_id is not None:
+        fixed = next((x for x in modules if x.id == module_id), None)
+        if not fixed:
+            raise HTTPException(status_code=404, detail="Module not found")
+    existing = {
+        (t.title or "").strip().lower()
+        for t in db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    }
+    created, skipped = [], []
+    for item in items:
+        if isinstance(item, dict):
+            title = str(item.get("description") or "").strip()[:200]
+        else:
+            title = str(item).strip()[:200]
+        if not title:
+            continue
+        if title.lower() in existing:
+            skipped.append(title)
+            continue
+        module = fixed or _pick_module(title, modules)
+        t = ProjectTask(
+            project_id=project_id,
+            module_id=module.id,
+            title=title,
+            description="From meeting #" + str(m.id),
+            estimate_hours=_estimate_hours(title),
+            depends_on="[]",
+            priority="Medium",
+            status="AI-Generated",
+        )
+        db.add(t)
+        created.append(t)
+        existing.add(title.lower())
+    db.commit()
+    for t in created:
+        db.refresh(t)
+    return {
+        "created": [
+            {
+                "id": t.id,
+                "module_id": t.module_id,
+                "title": t.title,
+                "estimate_hours": t.estimate_hours,
+            }
+            for t in created
+        ],
+        "skipped_duplicates": skipped,
+    }
+
+
+@router.patch("/{project_id}/meetings/{meeting_id}", response_model=MeetingOut)
+def update_meeting(project_id: int, meeting_id: int, body: dict, db: Session = Depends(get_db)):
+    m = (
+        db.query(ProjectMeeting)
+        .filter(ProjectMeeting.id == meeting_id, ProjectMeeting.project_id == project_id)
+        .first()
+    )
+    if not m:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if "title" in body:
+        m.title = body["title"]
+    if "summary" in body:
+        m.summary = body["summary"]
+    if "key_points" in body:
+        m.key_points = json.dumps(body["key_points"] or [])
+    if "decisions" in body:
+        m.decisions = json.dumps(body["decisions"] or [])
+    if "action_items" in body:
+        m.action_items = json.dumps(body["action_items"] or [])
+    db.commit()
+    db.refresh(m)
+    return to_out(m)
+
+
+import io
+import re
+import zipfile
+
+from fastapi import Request
+
+
+def _extract_text(filename: str, raw: bytes) -> str:
+    name = (filename or "").lower()
+    if name.endswith(".docx"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                xml = z.read("word/document.xml").decode("utf-8", "ignore")
+            return " ".join(re.findall(r"<w:t[^>]*>(.*?)</w:t>", xml, re.S))
+        except Exception:
+            return ""
+    text = raw.decode("utf-8", "ignore")
+    if name.endswith(".srt"):
+        text = re.sub(r"^\d+\s*$", "", text, flags=re.M)
+        text = re.sub(r"\d{2}:\d{2}:\d{2}[,.]\d{3} --> .*$", "", text, flags=re.M)
+    return text
+
+
+@router.post("/{project_id}/meetings/transcript", response_model=MeetingOut, status_code=201)
+async def meeting_from_transcript(project_id: int, request: Request, filename: str, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="File is empty")
+    name = filename or "transcript.txt"
+    if not name.lower().endswith((".txt", ".srt", ".docx", ".md")):
+        raise HTTPException(status_code=400, detail="Unsupported file format. Use TXT, SRT or DOCX")
+    text = _extract_text(name, raw).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Could not read text from this file")
+    result = summarize_meeting(text)
+    meeting = ProjectMeeting(
+        project_id=project_id,
+        title=name.rsplit(".", 1)[0][:200],
+        participants=json.dumps([]),
+        notes=text[:20000],
+        summary=result["summary"],
+        key_points=json.dumps(result.get("key_points", [])),
+        decisions=json.dumps(result["decisions"]),
+        action_items=json.dumps(result["action_items"]),
+    )
+    db.add(meeting)
+    db.commit()
+    db.refresh(meeting)
+    return to_out(meeting)
+import json
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, ProjectTask, ProjectRecommendation
+from app.schemas import RecommendationOut
+from app.services.recommend import build_facts, make_recommendations
+from app.services.recommend_actions import apply_action
+from app.services.roadmap import build_roadmap, enrich
+
+router = APIRouter(prefix="/api/v1/projects", tags=["Recommendations"])
+
+
+@router.get("/{project_id}/recommendations", response_model=list[RecommendationOut])
+def get_recommendations(
+    project_id: int,
+    days_available: int | None = None,
+    db: Session = Depends(get_db),
+):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    rows = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    if not rows:
+        raise HTTPException(status_code=400, detail="Generate tasks first")
+
+    tasks = [
+        {
+            "task_id": r.id,
+            "module_id": r.module_id,
+            "title": r.title,
+            "estimate_hours": r.estimate_hours or 0,
+            "depends_on": json.loads(r.depends_on or "[]"),
+        }
+        for r in rows
+    ]
+    data = enrich(build_roadmap(tasks))
+    facts = build_facts(data, days_available)
+    items = [{k: v for k, v in r.items() if k not in ("action", "type")} for r in make_recommendations(facts)]
+    return [RecommendationOut(**r) for r in items]
+
+
+STATUSES = {
+    "accept": "Accepted",
+    "reject": "Rejected",
+    "review": "Reviewed",
+    "dismiss": "Dismissed",
+}
+
+
+def rec_out(r: ProjectRecommendation) -> dict:
+    return {
+        "id": r.id,
+        "title": r.title,
+        "reason": r.reason,
+        "priority": r.priority,
+        "status": r.status,
+        "type": r.type or "Planning",
+        "task_id": r.task_id,
+        "action": json.loads(r.action or "{}"),
+    }
+
+
+@router.post("/{project_id}/recommendations/generate", status_code=201)
+def generate_saved_recommendations(
+    project_id: int,
+    days_available: int | None = None,
+    db: Session = Depends(get_db),
+):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    rows = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    if not rows:
+        raise HTTPException(status_code=400, detail="Generate tasks first")
+    tasks = [
+        {
+            "task_id": r.id,
+            "module_id": r.module_id,
+            "title": r.title,
+            "estimate_hours": r.estimate_hours or 0,
+            "depends_on": json.loads(r.depends_on or "[]"),
+        }
+        for r in rows
+    ]
+    items = make_recommendations(build_facts(enrich(build_roadmap(tasks)), days_available))
+
+    db.query(ProjectRecommendation).filter(
+        ProjectRecommendation.project_id == project_id,
+        ProjectRecommendation.status == "New",
+    ).delete(synchronize_session=False)
+
+    title_to_id = {r.title.strip().lower(): r.id for r in rows}
+    saved = []
+    for i in items:
+        act = i.get("action") or {}
+        tname = str(act.get("task") or "").strip().lower()
+        rec = ProjectRecommendation(
+            project_id=project_id,
+            title=str(i.get("title", ""))[:150],
+            type=str(i.get("type") or "Planning"),
+            task_id=title_to_id.get(tname),
+            reason=str(i.get("reason", "")),
+            priority=str(i.get("priority", "Medium")),
+            status="New",
+            action=json.dumps(act),
+        )
+        db.add(rec)
+        saved.append(rec)
+    db.commit()
+    for rec in saved:
+        db.refresh(rec)
+    return [rec_out(r) for r in saved]
+
+
+@router.get("/{project_id}/recommendations/saved")
+def list_saved_recommendations(project_id: int, db: Session = Depends(get_db)):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    rows = (
+        db.query(ProjectRecommendation)
+        .filter(ProjectRecommendation.project_id == project_id)
+        .order_by(ProjectRecommendation.id)
+        .all()
+    )
+    return [rec_out(r) for r in rows]
+
+
+@router.post("/{project_id}/recommendations/{rec_id}/{action}")
+def decide_recommendation(
+    project_id: int, rec_id: int, action: str, db: Session = Depends(get_db)
+):
+    if action not in STATUSES:
+        raise HTTPException(status_code=400, detail="Action must be accept, reject, review or dismiss")
+    rec = (
+        db.query(ProjectRecommendation)
+        .filter(
+            ProjectRecommendation.id == rec_id,
+            ProjectRecommendation.project_id == project_id,
+        )
+        .first()
+    )
+    if not rec:
+        raise HTTPException(status_code=404, detail="Recommendation not found")
+    rec.status = STATUSES[action]
+    applied = ""
+    if action == "accept":
+        applied = apply_action(db, rec)
+    db.commit()
+    db.refresh(rec)
+    out = rec_out(rec)
+    out["applied"] = applied
+    return outimport json
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Project, ProjectInsight, SRSDocument
+from app.schemas import InsightEdit, InsightOut
+from app.services.insights import KEYS, extract_insights
+
+router = APIRouter(prefix="/api/v1/projects", tags=["AI Analyzer"])
+
+
+def to_out(row: ProjectInsight) -> InsightOut:
+    return InsightOut(
+        id=row.id,
+        created_at=row.created_at,
+        **{k: json.loads(getattr(row, k) or "[]") for k in KEYS},
+    )
+
+
+def latest(db: Session, project_id: int):
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return (
+        db.query(ProjectInsight)
+        .filter(ProjectInsight.project_id == project_id)
+        .order_by(ProjectInsight.id.desc())
+        .first()
+    )
+
+
+@router.post("/{project_id}/insights/generate", response_model=InsightOut, status_code=201)
+def generate_insights(project_id: int, db: Session = Depends(get_db)):
+    latest(db, project_id)
+    srs = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.project_id == project_id)
+        .order_by(SRSDocument.id.desc())
+        .first()
+    )
+    if not srs or not srs.extracted_text:
+        raise HTTPException(status_code=400, detail="Upload an SRS first")
+
+    data = extract_insights(srs.extracted_text)
+    row = ProjectInsight(
+        project_id=project_id, **{k: json.dumps(v) for k, v in data.items()}
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return to_out(row)
+
+
+@router.get("/{project_id}/insights", response_model=InsightOut)
+def get_insights(project_id: int, db: Session = Depends(get_db)):
+    row = latest(db, project_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="No insights yet")
+    return to_out(row)
+
+
+@router.patch("/{project_id}/insights", response_model=InsightOut)
+def edit_insights(project_id: int, body: InsightEdit, db: Session = Depends(get_db)):
+    row = latest(db, project_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="No insights yet")
+    for k, v in body.model_dump(exclude_none=True).items():
+        setattr(row, k, json.dumps(v))
+    db.commit()
+    db.refresh(row)
+    return to_out(row)"""Idea -> SRS.
+
+Turns a short project idea into a structured SRS that the existing pipeline
+(analyze -> modules -> tasks -> roadmap) can consume without changes.
+
+The generated SRS is stored in SRSDocument.extracted_text, so everything
+downstream keeps working exactly as it does for an uploaded file.
+"""
+
+import re
+
+from app.services.llm import ask_llm_json
+
+MAX_IDEA_CHARS = 2000
+MAX_ROLES = 12
+MIN_REQUIREMENTS = 8
+MAX_REQUIREMENTS = 40
+
+DEFAULT_ROLES = [
+    {"key": "ui", "name": "UI Design"},
+    {"key": "frontend", "name": "Frontend"},
+    {"key": "backend", "name": "Backend"},
+    {"key": "ai", "name": "AI"},
+    {"key": "qa", "name": "Testing"},
+]
+
+EXAMPLE = """{
+  "project_name": "Short project name",
+  "summary": "3 sentences describing what the system does and for whom.",
+  "actors": [{"name": "Student", "description": "One sentence about this user."}],
+  "functional_requirements": [
+    {"id": "FR-01", "title": "Short title", "description": "The system shall ...",
+     "actor": "Student", "priority": "Must"}
+  ],
+  "non_functional_requirements": [
+    {"id": "NFR-01", "category": "Security", "description": "The system shall ..."}
+  ],
+  "modules": [
+    {"name": "2 to 4 words", "description": "One sentence.",
+     "covers": ["FR-01", "FR-02"]}
+  ],
+  "suggested_stack": {"frontend": "...", "backend": "...", "database": "...", "ai": "..."},
+  "assumptions": ["Anything you had to assume because the idea did not say it."]
+}"""
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def slug(value: str) -> str:
+    value = str(value or "").strip().lower()
+    value = re.sub(r"[^a-z0-9]+", "_", value).strip("_")
+    return value[:30]
+
+
+def normalize_roles(roles) -> list[dict]:
+    """Accept ['Backend', ...] or [{'key': 'backend', 'name': 'Backend'}, ...]."""
+    clean: list[dict] = []
+    seen: set[str] = set()
+
+    for item in (roles or [])[:MAX_ROLES]:
+        if isinstance(item, dict):
+            name = str(item.get("name") or item.get("key") or "").strip()
+            key = slug(item.get("key") or name)
+        else:
+            name = str(item).strip()
+            key = slug(name)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        clean.append({"key": key, "name": name or key.replace("_", " ").title()})
+
+    return clean or [dict(role) for role in DEFAULT_ROLES]
+
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _str(value, limit: int = 2000) -> str:
+    return str(value or "").strip()[:limit]
+
+
+# --------------------------------------------------------------------------
+# prompt
+# --------------------------------------------------------------------------
+
+def _build_prompt(idea: str, team_size: int, roles: list[dict], previous_error: str = "") -> str:
+    role_line = ", ".join(f"{r['name']}" for r in roles)
+    retry = ""
+    if previous_error:
+        retry = (
+            "\n\nYOUR PREVIOUS ANSWER WAS REJECTED. Reason: "
+            + previous_error
+            + "\nFix that and return the corrected JSON."
+        )
+
+    return (
+        "You are a senior software requirements analyst. Turn the project idea below "
+        "into a complete, professional SRS.\n\n"
+        "THE IDEA:\n" + idea + "\n\n"
+        "TEAM: " + str(team_size) + " people, with these roles: " + role_line + "\n\n"
+        "RULES:\n"
+        "1. Write only what the idea implies. Never add features the idea did not ask for "
+        "(no payments, no AI, no admin panel, no login unless the idea needs them).\n"
+        "2. If the idea is vague, do NOT invent details. Put them in 'assumptions' as "
+        "short statements the team can confirm or reject.\n"
+        "3. Never invent hardware models, prices, vendor names or delivery dates.\n"
+        "4. Each functional requirement is ONE testable sentence starting with "
+        "\"The system shall\". Between " + str(MIN_REQUIREMENTS) + " and "
+        + str(MAX_REQUIREMENTS) + " of them, no duplicates.\n"
+        "5. 'actors' are the people who use the system (patient, admin, driver). "
+        "They are NOT work roles (frontend, backend). Keep them separate.\n"
+        "6. Every functional requirement id must appear in at least one module's "
+        "'covers'. Every module covers at least one requirement.\n"
+        "7. Modules are capabilities, not layers. 3 to 8 modules.\n"
+        "8. priority is exactly one of: Must, Should, Could.\n"
+        "9. Match the size of the plan to the size of the idea. A one-screen app is "
+        "not a three-month project.\n"
+        "10. Write in English, even when the idea is written in Arabic.\n\n"
+        "Return ONLY valid JSON in exactly this shape:\n" + EXAMPLE + retry
+    )
+
+
+# --------------------------------------------------------------------------
+# validation
+# --------------------------------------------------------------------------
+
+def validate_srs(data) -> dict:
+    """Return a cleaned SRS dict, or raise ValueError with a readable reason."""
+    if not isinstance(data, dict):
+        raise ValueError("the answer was not a JSON object")
+
+    name = _str(data.get("project_name"), 120)
+    if not name:
+        raise ValueError("project_name is missing")
+
+    actors = []
+    for item in _as_list(data.get("actors"))[:20]:
+        actor = _str(item.get("name") if isinstance(item, dict) else item, 80)
+        if actor:
+            actors.append(
+                {
+                    "name": actor,
+                    "description": _str(item.get("description"), 300)
+                    if isinstance(item, dict) else "",
+                }
+            )
+    if not actors:
+        raise ValueError("actors is empty")
+
+    requirements = []
+    seen_ids = set()
+    for index, item in enumerate(_as_list(data.get("functional_requirements")), start=1):
+        if not isinstance(item, dict):
+            continue
+        text = _str(item.get("description"), 600)
+        if not text:
+            continue
+        req_id = _str(item.get("id"), 12) or f"FR-{index:02d}"
+        if req_id in seen_ids:
+            req_id = f"FR-{index:02d}"
+        seen_ids.add(req_id)
+        priority = _str(item.get("priority"), 10).capitalize()
+        requirements.append(
+            {
+                "id": req_id,
+                "title": _str(item.get("title"), 120) or text[:60],
+                "description": text,
+                "actor": _str(item.get("actor"), 80),
+                "priority": priority if priority in {"Must", "Should", "Could"} else "Must",
+            }
+        )
+
+    if len(requirements) < 3:
+        raise ValueError("fewer than 3 functional requirements were returned")
+
+    valid_ids = {r["id"] for r in requirements}
+
+    modules = []
+    covered: set[str] = set()
+    for item in _as_list(data.get("modules"))[:12]:
+        if not isinstance(item, dict):
+            continue
+        mod_name = _str(item.get("name"), 100)
+        if not mod_name:
+            continue
+        covers = [c for c in (_str(x, 12) for x in _as_list(item.get("covers"))) if c in valid_ids]
+        covered.update(covers)
+        modules.append(
+            {
+                "name": mod_name,
+                "description": _str(item.get("description"), 400),
+                "covers": covers,
+            }
+        )
+
+    if not modules:
+        raise ValueError("modules is empty")
+
+    missing = valid_ids - covered
+    if missing:
+        raise ValueError(
+            "these requirements are not covered by any module: "
+            + ", ".join(sorted(missing)[:10])
+        )
+
+    nfrs = []
+    for index, item in enumerate(_as_list(data.get("non_functional_requirements")), start=1):
+        if not isinstance(item, dict):
+            continue
+        text = _str(item.get("description"), 400)
+        if text:
+            nfrs.append(
+                {
+                    "id": _str(item.get("id"), 12) or f"NFR-{index:02d}",
+                    "category": _str(item.get("category"), 40) or "General",
+                    "description": text,
+                }
+            )
+
+    stack = data.get("suggested_stack") if isinstance(data.get("suggested_stack"), dict) else {}
+    assumptions = [_str(a, 300) for a in _as_list(data.get("assumptions")) if _str(a, 300)]
+
+    return {
+        "project_name": name,
+        "summary": _str(data.get("summary"), 1200),
+        "actors": actors,
+        "functional_requirements": requirements,
+        "non_functional_requirements": nfrs,
+        "modules": modules,
+        "suggested_stack": {str(k): _str(v, 80) for k, v in list(stack.items())[:8]},
+        "assumptions": assumptions[:10],
+    }
+
+
+# --------------------------------------------------------------------------
+# main entry point
+# --------------------------------------------------------------------------
+
+def idea_to_srs(idea: str, team_size: int = 5, roles=None) -> dict:
+    """Generate a validated SRS dict from a short idea. Raises on failure."""
+    idea = _str(idea, MAX_IDEA_CHARS)
+    if len(idea) < 10:
+        raise ValueError("the idea is too short to plan from")
+
+    clean_roles = normalize_roles(roles)
+    try:
+        team_size = max(1, min(int(team_size or 5), 50))
+    except (TypeError, ValueError):
+        team_size = 5
+
+    error = ""
+    for attempt in range(2):
+        data = ask_llm_json(_build_prompt(idea, team_size, clean_roles, error))
+        try:
+            return validate_srs(data)
+        except ValueError as exc:
+            error = str(exc)
+            print("IDEA SRS ATTEMPT", attempt + 1, "REJECTED:", error)
+
+    raise ValueError("could not generate a valid SRS: " + error)
+
+
+def srs_to_text(srs: dict) -> str:
+    """Render the SRS as plain text for SRSDocument.extracted_text.
+
+    Written in 'The system shall ...' form so the existing analyze step
+    (both the LLM path and the regex fallback) reads it correctly.
+    """
+    lines = [
+        "SOFTWARE REQUIREMENTS SPECIFICATION",
+        "",
+        "1. OVERVIEW",
+        srs["project_name"],
+        "",
+        srs.get("summary", ""),
+        "",
+        "2. ACTORS",
+    ]
+    for actor in srs["actors"]:
+        lines.append(f"- {actor['name']}: {actor['description']}".rstrip(": "))
+
+    lines += ["", "3. FUNCTIONAL REQUIREMENTS"]
+    for req in srs["functional_requirements"]:
+        lines.append(f"{req['id']} [{req['priority']}] {req['title']}")
+        lines.append(f"The system shall {req['description']}" if not req["description"]
+                     .lower().startswith("the system") else req["description"])
+        if req["actor"]:
+            lines.append(f"Actor: {req['actor']}")
+
+    if srs["non_functional_requirements"]:
+        lines += ["", "4. NON-FUNCTIONAL REQUIREMENTS"]
+        for nfr in srs["non_functional_requirements"]:
+            lines.append(f"{nfr['id']} [{nfr['category']}] {nfr['description']}")
+
+    lines += ["", "5. MODULES"]
+    for module in srs["modules"]:
+        covers = ", ".join(module["covers"]) or "none"
+        lines.append(f"- {module['name']}: {module['description']} (covers {covers})")
+
+    if srs["suggested_stack"]:
+        lines += ["", "6. SUGGESTED STACK"]
+        for key, value in srs["suggested_stack"].items():
+            lines.append(f"- {key}: {value}")
+
+    if srs["assumptions"]:
+        lines += ["", "7. ASSUMPTIONS"]
+        for item in srs["assumptions"]:
+            lines.append(f"- {item}")
+
+    return "\n".join(line for line in lines if line is not None)
+import re
+import time
+
+from app.services.llm import ask_llm, ask_llm_json
+
+# A short SRS goes to the model in one request. A long one is split at section
+# boundaries so the whole document is read, not only its first pages.
+SINGLE_CALL_CHARS = 60000
+CHUNK_CHARS = 28000
+MAX_CHUNKS = 16
+MAX_REQUIREMENTS = 300
+
+# A line only counts as a requirement when it states an obligation. This drops
+# UI component lists and descriptive lines the model sometimes returns.
+REQUIREMENT_RE = re.compile(
+    r"\b(shall|must|should|required|requires|cannot|can not|may only|only|"
+    r"never|prohibited|not allowed)\b",
+    re.IGNORECASE,
+)
+
+HEADING_RE = re.compile(
+    r"^\s*(?:"
+    r"MODULE\s*\d+"
+    r"|SECTION\s+\d+"
+    r"|\d+(?:\.\d+)*\.?\s+[A-Z]"
+    r"|[A-Z][A-Z0-9 &/()'\-]{6,}\s*$"
+    r")"
+)
+
+
+def analyze_text(text: str) -> dict:
+    flat = " ".join(line.strip() for line in text.splitlines() if line.strip())
+    sentences = re.split(r"(?<=[.!?])\s+", flat)
+    requirements = [
+        s for s in sentences if re.search(r"\b(shall|must|should)\b", s, re.IGNORECASE)
+    ]
+    summary = " ".join(sentences[:3])[:500]
+    return {"summary": summary, "requirements": requirements[:30]}
+
+
+def select_document_text(text: str) -> str:
+    """Return the document to analyse, trimmed only if it exceeds one request."""
+    cleaned = text.strip()
+    if len(cleaned) <= SINGLE_CALL_CHARS:
+        return cleaned
+    return cleaned[:SINGLE_CALL_CHARS]
+
+
+def split_into_chunks(text: str) -> list[str]:
+    """Cut the document at section headings, then pack the sections into chunks."""
+    text = text.strip()
+    if len(text) <= SINGLE_CALL_CHARS:
+        return [text]
+
+    sections, current = [], []
+    for line in text.splitlines():
+        if current and HEADING_RE.match(line):
+            sections.append("\n".join(current))
+            current = []
+        current.append(line)
+    if current:
+        sections.append("\n".join(current))
+
+    chunks, buf = [], ""
+    for section in sections:
+        if len(section) > CHUNK_CHARS:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            for i in range(0, len(section), CHUNK_CHARS):
+                chunks.append(section[i:i + CHUNK_CHARS])
+            continue
+        if buf and len(buf) + len(section) + 1 > CHUNK_CHARS:
+            chunks.append(buf)
+            buf = section
+        else:
+            buf = (buf + "\n" + section) if buf else section
+    if buf:
+        chunks.append(buf)
+
+    if len(chunks) > MAX_CHUNKS:
+        step = len(chunks) / MAX_CHUNKS
+        chunks = [chunks[int(i * step)] for i in range(MAX_CHUNKS)]
+
+    return [c for c in chunks if c.strip()]
+
+
+def requirement_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()[:160]
+
+
+def pick_module_text(text: str, number: str = "05") -> str:
+    n = int(number)
+    starts = [
+        m.start()
+        for m in re.finditer(rf"MODULE\s*0?{n}\b", text, re.IGNORECASE)
+        if m.start() > 3000
+    ]
+    if not starts:
+        return text[:20000]
+    start = starts[0]
+    rest = text[start:]
+    ends = []
+    for pattern in (
+        rf"MODULE\s*0?{n + 1}\b",
+        r"Documentation\s*&\s*Diagram",
+        r"Documentation\s*Home",
+        r"Page\s*96\b",
+    ):
+        m = re.search(pattern, rest, re.IGNORECASE)
+        if m and m.start() > 500:
+            ends.append(m.start())
+    end = min(ends) if ends else len(rest)
+    return rest[:end][:40000]
+
+
+def merge_summaries(summaries: list[str]) -> str:
+    """Turn the per-section summaries into one summary of the whole document."""
+    if not summaries:
+        return ""
+    if len(summaries) == 1:
+        return summaries[0][:1000]
+
+    joined = "\n".join("- " + s for s in summaries)
+    prompt = (
+        "You are a senior software requirements analyst. Below are short summaries "
+        "of consecutive sections of ONE software requirements document. Write ONE "
+        "summary of the whole document in 3 to 4 sentences of plain text. No lists, "
+        "no headings, no bullet points.\n\n" + joined
+    )
+    try:
+        return str(ask_llm(prompt)).strip()[:1000]
+    except Exception as e:
+        print("SUMMARY MERGE ERROR:", repr(e))
+        return summaries[0][:1000]
+
+
+def analyze_with_llm(text: str) -> dict:
+    chunks = split_into_chunks(text)
+    print("CHUNKS:", len(chunks))
+
+    requirements: list[str] = []
+    seen: set[str] = set()
+    summaries: list[str] = []
+
+    for index, section in enumerate(chunks, start=1):
+        print("CHUNK %d/%d LENGTH: %d" % (index, len(chunks), len(section)))
+        prompt = (
+            "You are a senior software requirements analyst. Read this part of an SRS "
+            "carefully. Extract EVERY individual requirement, do not summarize and do "
+            "not merge similar ones. Cover all features in the text (for example "
+            "Upload SRS, Project Analyzer, Generated Modules, Generated Tasks, "
+            "Roadmap, Chat Assistant, Meeting Summary, Recommendations). "
+            "Return ONLY valid JSON with two keys: "
+            '"summary" (3 to 4 sentences about the whole module) and '
+            '"requirements" (a list of strings). Write each requirement as one '
+            'complete sentence that starts with the feature name, like '
+            '"Roadmap: The system shall ...". Include business rules, validations, '
+            "constraints, statuses and outputs. Use only what is written in the "
+            "text, do not invent anything.\n\n" + section
+        )
+        try:
+            data = ask_llm_json(prompt)
+        except Exception as e:
+            print("LLM ERROR on chunk", index, repr(e))
+            continue
+
+        part = str(data.get("summary", "")).strip()
+        if part:
+            summaries.append(part[:1000])
+
+        for item in data.get("requirements", []):
+            value = str(item).strip()
+            if not value or len(value) < 25:
+                continue
+            if not REQUIREMENT_RE.search(value):
+                continue
+            key = requirement_key(value)
+            if key in seen:
+                continue
+            seen.add(key)
+            requirements.append(value)
+
+        if index < len(chunks):
+            time.sleep(1)
+
+    if not requirements:
+        print("LLM failed on every chunk, using the regex pass instead")
+        return analyze_text(text)
+
+    print("REQUIREMENTS:", len(requirements))
+    return {
+        "summary": merge_summaries(summaries),
+        "requirements": requirements[:MAX_REQUIREMENTS],
+    }
+import json
+import os
+import re
+import time
+import urllib.request
+
+from google import genai
+from google.genai import types
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+_gemini_down_until = 0.0
+
+
+def _gemini(prompt: str, retries: int = 2, json_mode: bool = False) -> str:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set in .env")
+
+    client = genai.Client(api_key=api_key)
+    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+
+    config = None
+    if json_mode:
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2,
+        )
+
+    last_error = None
+    for attempt in range(retries + 1):
+        try:
+            response = client.models.generate_content(
+                model=model, contents=prompt, config=config
+            )
+            text = response.text
+            if text and text.strip():
+                return text
+            last_error = RuntimeError("Empty response from LLM")
+        except Exception as e:
+            last_error = e
+        if attempt < retries:
+            time.sleep(2 ** attempt)
+    raise last_error
+
+
+def extract_json(raw: str):
+    text = raw.strip()
+    text = re.sub(r"^```(?:json)?", "", text).strip()
+    text = re.sub(r"```$", "", text).strip()
+    starts = [i for i in (text.find("{"), text.find("[")) if i != -1]
+    if not starts:
+        raise ValueError("No JSON found in LLM answer")
+    start = min(starts)
+    end = max(text.rfind("}"), text.rfind("]"))
+    return json.loads(text[start:end + 1])
+
+
+def ask_llm_json(prompt: str, retries: int = 2):
+    text = prompt
+    last_error = None
+    for attempt in range(retries + 1):
+        raw = ask_llm(text, retries=1, json_mode=True)
+        try:
+            return extract_json(raw)
+        except Exception as e:
+            last_error = e
+            text = (
+                prompt
+                + "\n\nYour previous answer was not valid JSON. "
+                "Return ONLY valid JSON, no markdown and no extra text."
+            )
+    raise ValueError("LLM did not return valid JSON: " + str(last_error))
+
+
+def _groq(prompt: str, retries: int = 2, json_mode: bool = False) -> str:
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY is not set in .env")
+    model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    payload = {"model": model, "temperature": 0.2,
+               "messages": [{"role": "user", "content": prompt}]}
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    body = json.dumps(payload).encode("utf-8")
+    last_error = None
+    for attempt in range(retries + 1):
+        try:
+            request = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=body,
+                headers={"Authorization": "Bearer " + api_key,
+                         "Content-Type": "application/json",
+                         "User-Agent": "gradify/1.0"},
+            )
+            with urllib.request.urlopen(request, timeout=180) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            text = data["choices"][0]["message"]["content"]
+            if text and text.strip():
+                return text
+            last_error = RuntimeError("Empty response from Groq")
+        except Exception as e:
+            last_error = e
+        if attempt < retries:
+            time.sleep(2 ** attempt)
+    raise last_error
+
+
+def _is_quota(error) -> bool:
+    m = str(error).lower()
+    return ("429" in m or "resource_exhausted" in m or "quota" in m
+            or "rate limit" in m)
+
+
+def ask_llm(prompt: str, retries: int = 2, json_mode: bool = False) -> str:
+    global _gemini_down_until
+    providers = ["gemini", "groq"]
+    if os.getenv("LLM_PROVIDER", "").strip().lower() == "groq":
+        providers = ["groq", "gemini"]
+    last_error = None
+    for name in providers:
+        if name == "groq" and not os.getenv("GROQ_API_KEY"):
+            continue
+        if name == "gemini" and _gemini_down_until > time.time():
+            continue
+        try:
+            if name == "gemini":
+                return _gemini(prompt, retries, json_mode)
+            return _groq(prompt, retries, json_mode)
+        except Exception as error:
+            last_error = error
+            if name == "gemini" and _is_quota(error):
+                _gemini_down_until = time.time() + 300
+                print("GEMINI QUOTA: using Groq for 300s")
+    if last_error is None:
+        raise RuntimeError("No LLM provider available: set GEMINI_API_KEY or GROQ_API_KEY")
+    raise last_error
+"""Full SRS writer.
+
+Turns an uploaded proposal (or any project document) into the same per-page SRS
+format the team writes by hand: modules at the top level, and inside every module
+one block per page with the same fourteen sections, in the same order.
+
+The whole document is built from the model in two passes: first the outline
+(modules and their pages), then one call per page for the content.
+
+A third, optional layer wraps the page blocks with what belongs to the document
+as a whole: non-functional requirements, one consolidated data model, glossary,
+assumptions, constraints, external interfaces, architecture and deployment, and
+a traceability matrix computed in code. It adds two model calls at most, and a
+failure there degrades one section to a note instead of losing the document.
+"""
+
+import re
+import time
+
+from app.services.llm import ask_llm_json
+
+SECTIONS = [
+    "Page Information",
+    "Purpose",
+    "UI Components",
+    "Buttons",
+    "Validations",
+    "Functional Requirements",
+    "User Flow",
+    "Business Rules",
+    "API Requirements",
+    "Database",
+    "Error Messages",
+    "Success Message",
+    "Acceptance Criteria",
+    "Notes",
+]
+
+MAX_SOURCE_CHARS = 20000
+MIN_MODULES = 4
+MAX_MODULES = 9
+MIN_PAGES = 3
+MAX_PAGES = 6
+PAUSE_SECONDS = 10.0
+
+
+def _trim(text: str, limit: int = MAX_SOURCE_CHARS) -> str:
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:limit]
+
+
+def _role_line(roles) -> str:
+    names = [str(r.get("name") or r.get("key") or "").strip() for r in (roles or [])]
+    names = [n for n in names if n]
+    return "The team roles are: " + ", ".join(names) + ".\n" if names else ""
+
+
+def _one_line(item) -> str:
+    """Turn whatever the model returned into one readable line."""
+    if not isinstance(item, dict):
+        return str(item).strip()
+    label = str(item.get("label") or item.get("name") or item.get("field") or "").strip()
+    detail = str(
+        item.get("action") or item.get("rule") or item.get("text")
+        or item.get("description") or ""
+    ).strip()
+    message = str(item.get("message") or "").strip()
+    if message:
+        detail = (detail + " (" + message + ")") if detail else message
+    if label and detail:
+        return label + ": " + detail
+    return label or detail
+
+
+def _as_list(value) -> list:
+    if isinstance(value, list):
+        items = [_one_line(v) for v in value]
+        return [item for item in items if item]
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return []
+
+
+def _coded_list(value, prefix: str, module_code: str) -> list:
+    items = []
+    for index, raw in enumerate(value or [], start=1):
+        if isinstance(raw, dict):
+            text = str(raw.get("text") or raw.get("description") or "").strip()
+            code = str(raw.get("id") or "").strip() or f"{prefix}-{module_code}-{index:02d}"
+        else:
+            text = re.sub(r"^[A-Za-z]{2,6}-[A-Za-z0-9]{1,6}-\d{1,3}\s*[:\-]\s*", "", str(raw).strip())
+            code = f"{prefix}-{module_code}-{index:02d}"
+        if text:
+            items.append({"id": code, "text": text})
+    return items
+
+
+AW = {"edit", "update", "delete", "remove", "view", "search", "filter",
+      "sort", "export", "backup", "restore", "import", "settings", "help",
+      "about", "statistics"}
+SY = {"edit": ("edit", "update", "modify"), "update": ("edit", "update", "modify"),
+      "delete": ("delete", "remove", "archive"), "remove": ("delete", "remove"),
+      "view": ("view", "detail", "preview"), "search": ("search", "find", "filter"),
+      "filter": ("filter", "search"), "sort": ("sort", "order"),
+      "export": ("export", "download", "backup"), "backup": ("backup", "export"),
+      "restore": ("restore", "import", "backup"), "import": ("import", "restore"),
+      "settings": ("setting", "preference", "config"), "help": ("help", "about"),
+      "about": ("about", "help"), "statistics": ("statistic", "summary", "report")}
+SW = {"a", "an", "the", "of", "for", "and", "or", "to", "in", "on", "with", "by",
+      "view", "screen", "page", "list", "management", "service", "services", "data",
+      "options", "option", "settings", "system", "single", "record", "records",
+      "details", "detail", "new", "edit", "delete", "create", "add", "update"}
+
+
+def _kw(t):
+    w = re.findall(r"[a-z]+", str(t or "").lower())
+    w = [x[:-1] if len(x) > 3 and x.endswith("s") else x for x in w]
+    return {x for x in w if x not in SW and len(x) > 2}
+
+
+def _sib_line(siblings):
+    names = [str(s).strip() for s in (siblings or []) if str(s).strip()]
+    if not names:
+        return ""
+    return ("These capability areas already belong to other modules of this "
+            "document, so do not plan a page for them here: "
+            + "; ".join(names) + ".\n")
+
+
+def _fl(f):
+    f = [str(x).strip() for x in (f or []) if str(x).strip()]
+    if not f:
+        return ""
+    return ("The application must be complete. Every one of these features must be "
+            "covered somewhere: " + "; ".join(f) + ".\n")
+
+
+def plan_features(src, title="", roles=None):
+    q = ("List every feature this application needs in order to be complete. For "
+         "each kind of record it stores give the whole lifecycle: create, list, "
+         "details, edit, delete. Add dashboard, search, settings, backup or export "
+         "and restore, and help or about, unless the document rules them out. Never "
+         "add what the document rules out: an offline-only app gets no account, "
+         "sync, cloud or sharing. Short Title Case phrases. Return ONLY a JSON list "
+         "of strings.\n" + _role_line(roles) + "Project: " + (title or "Untitled")
+         + "\n\nDocument:\n" + _trim(src))
+    data = ask_llm_json(q)
+    out = []
+    for x in (data if isinstance(data, list) else []):
+        t = _one_line(x)[:80]
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def _missing(features, modules):
+    """A feature counts as covered only by a page that names its own head word,
+    so "Backup Settings Page" no longer covers "Application Settings"."""
+    pages = [str(p).lower() for m in modules for p in (m.get("pages") or [])]
+    miss = []
+    for f in features or []:
+        words = re.findall(r"[a-z]+", str(f).lower())
+        k = _kw(f)
+        head = next((x for x in words if x in k), "")
+        act = [x for x in set(words) if x in AW]
+        ok = False
+        for p in pages:
+            if act:
+                if head and head not in p:
+                    continue
+                if any(s in p for x in act for s in SY.get(x, (x,))):
+                    ok = True
+                    break
+            elif k and all(x in p for x in k):
+                ok = True
+                break
+        if not ok:
+            miss.append(str(f))
+    return miss
+
+
+_ACT = {"create", "add", "new", "edit", "update", "delete", "remove", "list",
+        "view", "search", "filter", "export", "backup", "restore", "import",
+        "sort", "detail", "details", "manage", "management", "history"}
+
+
+def _cap(p):
+    """The one capability a page is about, or None when its name is action-qualified."""
+    words = re.findall(r"[a-z]+", str(p).lower())
+    if any(w in _ACT for w in words):
+        return None
+    k = _kw(p)
+    for w in words:
+        if w in k:
+            return w
+    return None
+
+
+def _dedupe(modules):
+    """Keep one page per capability, in the module whose own name names it."""
+    groups = {}
+    for mi, m in enumerate(modules):
+        for p in m.get("pages") or []:
+            c = _cap(p)
+            if c:
+                groups.setdefault(c, []).append((mi, str(p)))
+    drop = set()
+    for c, hits in groups.items():
+        if len(hits) < 2:
+            continue
+        named = [h for h in hits
+                 if c in re.findall(r"[a-z]+", str(modules[h[0]]["name"]).lower())]
+        keep = named[0] if named else hits[0]
+        for h in hits:
+            if h != keep:
+                drop.add(h)
+                print("DEDUPE: dropped %s from %s" % (h[1], modules[h[0]]["name"]))
+    if not drop:
+        return modules
+    out = []
+    for mi, m in enumerate(modules):
+        m["pages"] = [p for p in m["pages"] if (mi, str(p)) not in drop]
+        if m["pages"]:
+            out.append(m)
+    return out
+
+
+def _owner(f, modules):
+    w = _kw(f)
+    best, sc = None, 0
+    for m in modules:
+        h = len(w & _kw(m.get("name") or ""))
+        if h > sc:
+            best, sc = m, h
+    return best, sc
+
+
+def plan_module_names(source_text: str, project_title: str = "", roles=None,
+                      features=None) -> list:
+    """First pass: only the module list. Kept small so the JSON never truncates."""
+    prompt = (
+        "You are a senior software requirements analyst. Read the project document "
+        "below and list the modules its software requirements specification needs.\n"
+        "Return ONLY valid JSON: a list of objects, each with "
+        '"name" (2 to 5 words, Title Case) and "code" (2 to 5 uppercase letters, a '
+        "short abbreviation of that module, unique across the list, e.g. AUTH, PROJ, "
+        "TASK, DOC, SUP, ADMIN).\n"
+        f"Return {MIN_MODULES} to {MAX_MODULES} modules. Cover every capability the "
+        "document describes and nothing else. Every module must cover a different "
+        "area: never repeat a capability that another module already covers, and do "
+        "not add a module only to reach the minimum. Anything the document marks as "
+        "out of scope must not appear as a module. Never invent a capability the "
+        "document does not mention, for example a server, sync or cloud module for "
+        "an app the document describes as offline only. No pages and no "
+        "descriptions, "
+        "just the module names and their codes.\n"
+        "Every module must own its own capability area: never create a module "
+        "for a capability that is one page inside another module you list, "
+        "such as a map module when the records module already shows a map.\n"
+        + _fl(features)
+        + _role_line(roles)
+        + "Project: " + (project_title or "Untitled") + "\n\nDocument:\n"
+        + _trim(source_text)
+    )
+    modules = []
+    for item in ask_llm_json(prompt) or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()[:80]
+        if not name:
+            continue
+        code = re.sub(r"[^A-Z]", "", str(item.get("code") or "").upper())[:5]
+        modules.append({"name": name, "code": code})
+        if len(modules) >= MAX_MODULES:
+            break
+    _unique_codes(modules)
+    return modules
+
+
+def _page_key(name: str) -> str:
+    return "".join(re.findall(r"[a-z]", str(name or "").lower()))
+
+
+def _taken_line(taken) -> str:
+    names = [str(t) for t in (taken or []) if t]
+    if not names:
+        return ""
+    return ("These pages are already planned in other modules and must not be "
+            "repeated here: " + "; ".join(names) + ".\n")
+
+def plan_pages(module_name: str, source_text: str, roles=None, taken=None,
+               features=None, siblings=None) -> list:
+    """Second pass: the pages inside one module, one small call per module."""
+    prompt = (
+        "You are a senior software requirements analyst. Below is one module of a "
+        "software requirements specification.\n"
+        f"Module: {module_name}\n"
+        "List the pages that belong to this module: the screens or feature areas a "
+        "user actually works in.\n"
+        "Return ONLY valid JSON: a list of strings. Each string is 2 to 5 words, "
+        f"Title Case, and names exactly one page. Give {MIN_PAGES} to {MAX_PAGES} "
+        "pages. Do not include a page for anything the document does not describe, "
+        "for anything the document marks as out of scope, or for a screen that "
+        "another module already owns.\n"
+        + _fl(features)
+        + _sib_line(siblings)
+        + ("Never plan a page whose capability an already planned page covers, "
+           "even under another name: no second map page, no second export "
+           "page.\n")
+        + _taken_line(taken)
+        + _role_line(roles)
+        + "\nDocument:\n" + _trim(source_text)
+    )
+    taken_keys = {_page_key(t) for t in (taken or [])}
+    pages = []
+    for item in ask_llm_json(prompt) or []:
+        text = _one_line(item)[:80]
+        if not text or text in pages or _page_key(text) in taken_keys:
+            continue
+        pages.append(text)
+        if len(pages) >= MAX_PAGES:
+            break
+    return pages
+
+
+def plan_modules(source_text: str, project_title: str = "", roles=None) -> list:
+    """Whole outline at once, for callers that do not need the page-by-page control."""
+    features = plan_features(source_text, project_title, roles)
+    print("FEATURES:", len(features))
+    modules = plan_module_names(source_text, project_title, roles, features)
+    for module in modules:
+        module["pages"] = plan_pages(module["name"], source_text, roles)
+    return [module for module in modules if module["pages"]]
+
+
+def _initials(name: str, index: int) -> str:
+    letters = "".join(word[0] for word in re.findall(r"[A-Za-z]+", name) if word)
+    code = re.sub(r"[^A-Z]", "", letters.upper())[:4]
+    return code if len(code) >= 2 else "M%02d" % index
+
+
+def _unique_codes(modules: list) -> None:
+    seen = {}
+    for index, module in enumerate(modules, start=1):
+        code = module.get("code") or _initials(module["name"], index)
+        base, bump = code, 1
+        while code in seen:
+            bump += 1
+            code = (base[:2] + str(bump))[:3]
+        seen[code] = True
+        module["code"] = code
+
+
+def write_page(module_name: str, page_name: str, module_code: str,
+               source_text: str, roles=None) -> dict:
+    """Second pass: the fourteen sections of one page."""
+    prompt = (
+        "You are a senior software requirements analyst writing one page of a "
+        "software requirements specification. Return ONLY one valid JSON object with "
+        "exactly these keys, in this order:\n"
+        '"page_info" (one string: the route path, who may open the page, what it shows), '
+        '"purpose" (one string, 1 to 2 sentences), '
+        '"ui_components" (list of strings, each a named element on the page), '
+        '"buttons" (list of strings, each "Label: what it does"), '
+        '"validations" (list of strings, each a concrete rule with its limit), '
+        '"functional_requirements" (one requirement per behaviour the page really has, usually 3 to 9, never padded, each one complete sentence '
+        'that starts with "The system shall "), '
+        '"user_flow" (list of strings, the steps in order), '
+        '"business_rules" (list of 2 to 4 strings, each one rule), '
+        '"api_requirements" (list of strings, each "METHOD /path - what it returns"), '
+        '"database" (list of strings, each "table_name: key columns"), '
+        '"error_messages" (list of strings, each "condition: message", the condition naming the exact failing state, and one for every validation on the page), '
+        '"success_message" (one string), '
+        '"acceptance_criteria" (list of strings, each checkable), '
+        '"notes" (list of strings, may be empty).\n'
+        "Use only what the document implies. Do not invent unrelated features. "
+        "Every requirement must be testable: no vague words such as fast, easy, "
+        "modern, user-friendly or secure at all times. Write only about the page "
+        "named above; never describe another screen.\n"
+        + _role_line(roles)
+        + f"\nModule: {module_name}\nPage: {page_name}\n\nDocument:\n"
+        + _trim(source_text)
+    )
+    data = ask_llm_json(prompt)
+    if not isinstance(data, dict):
+        raise ValueError("page answer was not an object")
+
+    return {
+        "page_info": str(data.get("page_info") or "").strip(),
+        "purpose": str(data.get("purpose") or "").strip(),
+        "ui_components": _as_list(data.get("ui_components")),
+        "buttons": _as_list(data.get("buttons")),
+        "validations": _as_list(data.get("validations")),
+        "functional_requirements": _coded_list(
+            data.get("functional_requirements"), "FR", module_code
+        ),
+        "user_flow": _as_list(data.get("user_flow")),
+        "business_rules": _coded_list(data.get("business_rules"), "BR", module_code),
+        "api_requirements": _as_list(data.get("api_requirements")),
+        "database": _as_list(data.get("database")),
+        "error_messages": _as_list(data.get("error_messages")),
+        "success_message": str(data.get("success_message") or "").strip(),
+        "acceptance_criteria": _as_list(data.get("acceptance_criteria")),
+        "notes": _as_list(data.get("notes")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Document-level layer
+#
+# The page blocks above describe one screen each. A submission also needs the
+# requirements and the structure that belong to the document as a whole:
+# non-functional requirements, one consolidated data model, a glossary,
+# assumptions, constraints, external interfaces, an architecture section and a
+# traceability matrix. This layer wraps the page blocks and changes none of
+# them: not one page section and not one FR/BR code.
+#
+# Only two model calls are added, both optional. A failure degrades that one
+# section to a written note; the build still finishes and no page becomes a
+# stub.
+# ---------------------------------------------------------------------------
+
+NFR_CATEGORIES = ["Performance", "Security", "Reliability", "Usability",
+                  "Compatibility", "Maintainability", "Scalability",
+                  "Accessibility"]
+NFR_MIN = 15
+NFR_MAX = 20
+DOC_PAUSE_SECONDS = 10.0
+MAX_ENTITIES = 40
+MAX_GLOSSARY = 20
+
+
+def _safe_json(prompt: str, label: str):
+    """One optional model call. Returns None instead of stopping the build."""
+    try:
+        return ask_llm_json(prompt)
+    except Exception as exc:  # a missing section must never cost the document
+        print("DOC %s ERROR: %r" % (label, exc))
+        return None
+
+
+def _clean(value, limit: int = 0) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text[:limit] if limit and len(text) > limit else text
+
+
+def _norm_category(raw) -> str:
+    key = re.sub(r"[^a-z]", "", str(raw or "").lower())
+    if not key:
+        return "General"
+    for needle, name in (
+        ("access", "Accessibility"),
+        ("perform", "Performance"),
+        ("efficien", "Performance"),
+        ("latenc", "Performance"),
+        ("secur", "Security"),
+        ("privac", "Security"),
+        ("reliab", "Reliability"),
+        ("availab", "Reliability"),
+        ("offline", "Reliability"),
+        ("robust", "Reliability"),
+        ("usab", "Usability"),
+        ("compat", "Compatibility"),
+        ("platform", "Compatibility"),
+        ("maintain", "Maintainability"),
+        ("scal", "Scalability"),
+        ("usability", "Usability"),
+    ):
+        if needle in key:
+            return name
+    return "General"
+
+
+def _nfr_groups(nfrs) -> list:
+    """Non-functional requirements in category order, ids ascending inside a group."""
+    groups, order = {}, []
+    for item in nfrs or []:
+        if not isinstance(item, dict) or not item.get("text"):
+            continue
+        category = str(item.get("category") or "General")
+        if category not in groups:
+            groups[category] = []
+            order.append(category)
+        groups[category].append(item)
+    order.sort(key=lambda c: (NFR_CATEGORIES.index(c)
+                              if c in NFR_CATEGORIES else len(NFR_CATEGORIES), c))
+    return [(category, groups[category]) for category in order]
+
+
+def _build_nfrs(raw) -> list:
+    items, seen = [], set()
+    for entry in raw if isinstance(raw, list) else []:
+        if isinstance(entry, dict):
+            text = entry.get("text") or entry.get("requirement") or entry.get("description")
+            category = entry.get("category") or entry.get("type")
+        else:
+            text, category = entry, ""
+        text = re.sub(r"^NFR[-\s]?\d{1,3}\s*[:\-.)]\s*", "", _clean(text), flags=re.I)
+        if not text or text.lower() in seen:
+            continue
+        seen.add(text.lower())
+        items.append({"category": _norm_category(category), "text": text})
+    items = items[:NFR_MAX]
+    # ids follow the category order, so NFR-01..NFR-nn read in groups
+    numbered, counter = [], 0
+    for _category, group in _nfr_groups(items):
+        for item in group:
+            counter += 1
+            item["id"] = "NFR-%02d" % counter
+            numbered.append(item)
+    return numbered
+
+
+def _build_glossary(raw) -> list:
+    terms, seen = [], set()
+    for entry in raw if isinstance(raw, list) else []:
+        if isinstance(entry, dict):
+            term = _clean(entry.get("term") or entry.get("name"), 60)
+            definition = _clean(entry.get("definition") or entry.get("meaning"))
+        else:
+            term, definition = _clean(entry, 60), ""
+        if not term or not definition or term.lower() in seen:
+            continue
+        seen.add(term.lower())
+        terms.append({"term": term, "definition": definition})
+        if len(terms) >= MAX_GLOSSARY:
+            break
+    return terms
+
+
+def _build_strings(raw, limit: int = 12) -> list:
+    out = []
+    for entry in raw if isinstance(raw, list) else []:
+        if isinstance(entry, dict):
+            text = _clean(entry.get("text") or entry.get("description")
+                          or entry.get("name"))
+        else:
+            text = _clean(entry)
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _build_interfaces(raw) -> list:
+    out = []
+    for entry in raw if isinstance(raw, list) else []:
+        if isinstance(entry, dict):
+            name = _clean(entry.get("name") or entry.get("interface"), 80)
+            kind = _clean(entry.get("type") or entry.get("kind"), 60) or "Software interface"
+            detail = _clean(entry.get("detail") or entry.get("description")
+                            or entry.get("direction"))
+        else:
+            name, detail = _clean(entry, 80), ""
+            kind = "Software interface"
+        if name:
+            out.append({"name": name, "type": kind, "detail": detail})
+    return out[:10]
+
+
+# ------------------------------------------------------------------ data model
+def _entity_fields(raw):
+    """Split one page "Database" entry into (entity name, [fields])."""
+    if isinstance(raw, dict):
+        name = _clean(raw.get("table") or raw.get("name") or raw.get("entity"), 40)
+        fields = raw.get("columns") or raw.get("fields") or raw.get("key_fields") or []
+        if isinstance(fields, str):
+            fields = [f for f in re.split(r"[,;]", fields) if f.strip()]
+        return re.sub(r"\s+", "_", name), [_clean(f) for f in fields if _clean(f)][:24]
+    text = _clean(raw).strip("` ")
+    if not text:
+        return "", []
+    head, tail = "", ""
+    for separator in (":", " - ", " \u2013 ", " -> ", "->"):
+        index = text.find(separator)
+        if index > 0:
+            head, tail = text[:index], text[index + len(separator):]
+            break
+    if not head:
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_ ]{0,40}?)\s*[\(\[]([^\)\]]*)[\)\]]", text)
+        if match:
+            head, tail = match.group(1), match.group(2)
+        else:
+            parts = text.split(None, 1)
+            head, tail = parts[0], (parts[1] if len(parts) > 1 else "")
+    name = re.sub(r"^(table|entity|collection)\s+", "", head.strip("` "), flags=re.I)
+    name = re.sub(r"\s+", "_", name.strip())[:40]
+    fields = [_clean(f).strip("`") for f in re.split(r"[,;]", tail) if _clean(f)]
+    return name, fields[:24]
+
+
+def collect_entities(modules) -> list:
+    """Every entity the generated page blocks already name, merged by name."""
+    entities, order = {}, []
+    for module in modules or []:
+        for page in module.get("pages") or []:
+            for raw in page.get("database") or []:
+                name, fields = _entity_fields(raw)
+                if not name:
+                    continue
+                key = name.lower()
+                if key not in entities:
+                    entities[key] = {"name": name, "fields": [],
+                                     "relationships": [], "sources": []}
+                    order.append(key)
+                record = entities[key]
+                known = {f.lower() for f in record["fields"]}
+                for field in fields:
+                    if field.lower() not in known:
+                        record["fields"].append(field)
+                        known.add(field.lower())
+                source = "%s / %s" % (module.get("name"), page.get("name"))
+                if source not in record["sources"]:
+                    record["sources"].append(source)
+    return [entities[key] for key in order][:MAX_ENTITIES]
+
+
+def _merge_relationships(entities, raw) -> None:
+    by_key = {}
+    for entity in entities:
+        by_key[re.sub(r"[^a-z]", "", entity["name"].lower())] = entity
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        key = re.sub(r"[^a-z]", "", _clean(entry.get("name")).lower())
+        entity = by_key.get(key)
+        if not entity:
+            continue
+        relations = _build_strings(entry.get("relationships"), 6)
+        if relations:
+            entity["relationships"] = relations
+
+
+# ------------------------------------------------------------------- prompts
+def _quality_prompt(source_text: str, title: str, roles) -> str:
+    return (
+        "You are a senior requirements analyst. Write the document-level quality "
+        "requirements for this project's software requirements specification.\n"
+        "Return ONLY one valid JSON object with exactly these keys:\n"
+        '"non_functional_requirements" (a list of %d to %d objects, each '
+        '{"category": one of Performance, Security, Reliability, Usability, '
+        'Compatibility, Maintainability, Scalability, Accessibility; "text": one '
+        'sentence that states a concrete number or bound a tester can check, for '
+        'example milliseconds, seconds, megabytes, records, concurrent users, '
+        'percent, attempts, browsers, retries or hours}), '
+        '"glossary" (a list of 10 to 20 objects {"term": "...", "definition": "one '
+        'sentence"}, the domain and technical terms this document itself uses), '
+        '"assumptions" (a list of 4 to 8 strings, each something the design assumes '
+        'to be true), '
+        '"constraints" (a list of 4 to 8 strings, each a limit the build works '
+        'inside: platform, technology, hardware, deadline, budget, law), '
+        '"external_interfaces" (a list of 3 to 8 objects {"name": "...", "type": one '
+        'of User interface, Software interface, Hardware interface, Communication '
+        'interface, "detail": what crosses the boundary and in which direction}).\n'
+        "Write about this project only. Never import a requirement from another "
+        "product. Never repeat a page requirement. Every non-functional requirement "
+        "must be checkable, so never use fast, easy, modern or user-friendly without "
+        "a number next to it. Return JSON only.\n"
+        % (NFR_MIN, NFR_MAX)
+        + _role_line(roles)
+        + "Project: " + (title or "Untitled")
+        + "\n\nDocument:\n" + _trim(source_text)
+    )
+
+
+def _structure_prompt(title: str, modules, entities, interfaces) -> str:
+    inventory = "\n".join(
+        "- %s: %s" % (entity["name"], ", ".join(entity["fields"][:12]) or "(no fields named)")
+        for entity in entities
+    ) or "- (none)"
+    module_line = "; ".join(str(m.get("name")) for m in modules or [])
+    interface_line = "; ".join("%s (%s)" % (i["name"], i["type"]) for i in interfaces) or "(none)"
+    return (
+        "You are a senior software architect finishing a software requirements "
+        "specification. Below are the entities the specification's page database "
+        "sections already name, the module list and the external interfaces.\n"
+        "Return ONLY one valid JSON object with exactly these keys:\n"
+        '"entities" (a list of objects, one for EVERY entity in the list below, each '
+        '{"name": the entity name exactly as given, "relationships": a list of 1 to 4 '
+        'strings, each "many-to-one <other entity> through <foreign key>"}), '
+        '"erd_summary" (a list of 4 to 8 strings: the central entity, the main '
+        'aggregates and the paths between them, so a reader gets the shape of the '
+        'data without the table), '
+        '"architecture" (an object {"overview": 2 to 4 sentences, "components": a list '
+        'of 4 to 9 objects {"name": "...", "responsibility": "one sentence"}, '
+        '"storage": a list of 3 to 6 strings on how the data is stored, "deployment": '
+        'a list of 3 to 6 strings on how the system is run and released}).\n'
+        "Use exactly the entities listed: do not add, rename, merge or drop one. "
+        "Name a real technology only when the document names it; otherwise describe "
+        "the responsibility. Return JSON only.\n"
+        "Project: " + (title or "Untitled") + "\n"
+        "Modules: " + (module_line or "(none)") + "\n"
+        "External interfaces: " + interface_line + "\n\n"
+        "Entities named by the pages:\n" + inventory
+    )
+
+
+# --------------------------------------------------------- document assembly
+def build_document_sections(source_text: str, project_title: str = "", roles=None,
+                            modules=None) -> dict:
+    """The document-level layer. Two optional model calls, never a hard failure."""
+    modules = modules or []
+    document = {
+        "non_functional_requirements": [],
+        "data_model": {"entities": [], "erd_summary": [], "note": ""},
+        "glossary": [],
+        "assumptions": [],
+        "constraints": [],
+        "external_interfaces": [],
+        "architecture": {"overview": "", "components": [], "storage": [],
+                         "deployment": []},
+        "traceability": [],
+        "document_notes": [],
+    }
+    notes = document["document_notes"]
+    entities = collect_entities(modules)
+    document["data_model"]["entities"] = entities
+    if not entities:
+        document["data_model"]["note"] = (
+            "No page in this document has a Database section that names an entity, "
+            "so there is nothing to consolidate."
+        )
+
+    # ---- call 1: quality layer
+    time.sleep(DOC_PAUSE_SECONDS)
+    quality = _safe_json(_quality_prompt(source_text, project_title, roles), "QUALITY")
+    if isinstance(quality, dict):
+        document["non_functional_requirements"] = _build_nfrs(
+            quality.get("non_functional_requirements"))
+        document["glossary"] = _build_glossary(quality.get("glossary"))
+        document["assumptions"] = _build_strings(quality.get("assumptions"))
+        document["constraints"] = _build_strings(quality.get("constraints"))
+        document["external_interfaces"] = _build_interfaces(
+            quality.get("external_interfaces"))
+    else:
+        notes.append("The non-functional requirements, glossary, assumptions, "
+                     "constraints and external interfaces could not be generated in "
+                     "this run; run the generation again to add them. Every page "
+                     "block in this document is complete and unaffected.")
+
+    nfrs = document["non_functional_requirements"]
+    if nfrs and len(nfrs) < NFR_MIN:
+        notes.append("Only %d non-functional requirements were returned (%d to %d "
+                     "expected); add the missing ones before submission."
+                     % (len(nfrs), NFR_MIN, NFR_MAX))
+    flat = [item for item in nfrs if not re.search(r"\d", item["text"])]
+    if flat:
+        notes.append("These non-functional requirements state no number or bound: "
+                     + ", ".join(item["id"] for item in flat) + ".")
+
+    # ---- call 2: structure layer
+    time.sleep(DOC_PAUSE_SECONDS)
+    structure = _safe_json(
+        _structure_prompt(project_title, modules, entities,
+                          document["external_interfaces"]), "STRUCTURE")
+    if isinstance(structure, dict):
+        _merge_relationships(entities, structure.get("entities"))
+        document["data_model"]["erd_summary"] = _build_strings(
+            structure.get("erd_summary"), 10)
+        architecture = structure.get("architecture")
+        if isinstance(architecture, dict):
+            document["architecture"] = {
+                "overview": _clean(architecture.get("overview")),
+                "components": [{"name": _clean(c.get("name"), 80),
+                                "responsibility": _clean(c.get("responsibility"))}
+                               for c in (architecture.get("components") or [])
+                               if isinstance(c, dict) and _clean(c.get("name"))],
+                "storage": _build_strings(architecture.get("storage")),
+                "deployment": _build_strings(architecture.get("deployment")),
+            }
+        if entities and not any(entity["relationships"] for entity in entities):
+            notes.append("The entity relationships could not be derived in this run; "
+                         "the entity and field list below is complete.")
+    else:
+        notes.append("The data-model relationships and the architecture narrative "
+                     "could not be generated in this run. The entity and field list "
+                     "below was read from the page Database sections and is complete; "
+                     "the architecture section was derived from the module list.")
+
+    architecture = document["architecture"]
+    if not architecture.get("components"):
+        # derived from the document itself, so the section is never empty
+        architecture["components"] = [
+            {"name": str(module.get("name")),
+             "responsibility": "The pages of this module: "
+                               + ", ".join(str(p.get("name")) for p in
+                                           (module.get("pages") or [])[:6]) + "."}
+            for module in modules
+        ]
+        architecture["storage"] = architecture["storage"] or [
+            "One relational database; the entities and their relationships are in "
+            "the Data Model section.",
+            "Documents the user uploads are stored as files and referenced by the "
+            "row that describes them.",
+        ]
+        architecture["deployment"] = architecture["deployment"] or [
+            "A web client talks to one HTTP API; the API owns the database and the "
+            "model calls.",
+            "The API is started as a single service and reads its configuration "
+            "(database location, model provider key) from the environment.",
+        ]
+        if not architecture.get("overview"):
+            architecture["overview"] = (
+                "The product is built as %d module(s): %s. Each module owns the pages "
+                "listed against it in the Modules and Pages section."
+                % (len(modules), "; ".join(str(m.get("name")) for m in modules))
+            )
+
+    # ---- traceability matrix, computed in code
+    document["traceability"] = build_traceability(modules)
+    unmatched = [row for row in document["traceability"] if row["basis"] == "none"]
+    if unmatched:
+        notes.append("%d of %d functional requirements sit on a page with no "
+                     "acceptance criterion, so nothing in the document proves them: "
+                     "%s." % (len(unmatched), len(document["traceability"]),
+                              ", ".join(row["requirement"] for row in unmatched[:12])
+                              + (" ..." if len(unmatched) > 12 else "")))
+    loose = [row for row in document["traceability"] if row["basis"] == "page"]
+    if loose:
+        notes.append("%d of %d functional requirements have no acceptance criterion "
+                     "that names them; the matrix points to the page-level criteria "
+                     "instead." % (len(loose), len(document["traceability"])))
+    return document
+
+
+_TRACE_STOP = {
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "then",
+    "than", "there", "these", "those", "them", "they", "their", "must", "shall",
+    "should", "can", "may", "will", "not", "any", "all", "each", "only", "able",
+    "allow", "allows", "allowed", "provide", "provides", "display", "displays",
+    "show", "shows", "shown", "view", "views", "new", "existing", "same", "own",
+    "which", "what", "where", "who", "has", "have", "been", "after", "before",
+    "between", "over", "under", "via", "using", "use", "used", "system", "user",
+    "users", "page", "screen", "application", "app", "and/or", "one", "two",
+    "his", "her", "its", "our", "your", "also", "either", "both", "more", "most",
+}
+
+
+def _trace_words(text) -> set:
+    words = set()
+    for word in re.findall(r"[a-z]{3,}", str(text or "").lower()):
+        if word in _TRACE_STOP:
+            continue
+        words.add(word[:-1] if len(word) > 4 and word.endswith("s") else word)
+    return words
+
+
+def _trace_match(requirement: str, criteria: list) -> list:
+    """The page criteria that share real words with this requirement."""
+    wanted = _trace_words(requirement)
+    scored = sorted(((len(wanted & _trace_words(c)), i) for i, c in enumerate(criteria)),
+                    reverse=True)
+    if not scored or scored[0][0] < 2:
+        return []
+    top = scored[0][0]
+    return [criteria[i] for score, i in scored if score >= 2 and score >= top - 1][:3]
+
+
+def build_traceability(modules) -> list:
+    """Every FR id -> module -> page -> the acceptance criteria that prove it."""
+    rows = []
+    for module in modules or []:
+        for page in module.get("pages") or []:
+            criteria = [_clean(c) for c in (page.get("acceptance_criteria") or [])
+                        if _clean(c)]
+            for requirement in page.get("functional_requirements") or []:
+                text = str(requirement.get("text") or "").strip()
+                matched = _trace_match(text, criteria)
+                if matched:
+                    basis = "matched"
+                elif criteria:
+                    basis, matched = "page", criteria[:2]
+                else:
+                    basis = "none"
+                rows.append({"requirement": str(requirement.get("id") or ""),
+                             "text": text,
+                             "module": str(module.get("name") or ""),
+                             "page": str(page.get("name") or ""),
+                             "acceptance": matched,
+                             "basis": basis})
+    return rows
+
+
+def pdf_document(srs: dict, project_title: str = "") -> dict:
+    """The dict render_srs_pdf wants, carrying the document-level sections."""
+    srs = srs or {}
+    title = project_title or srs.get("project_name") or "Project"
+    document = {
+        "project_title": title,
+        "modules": [{"name": "Module %02d %s" % (number, module["name"]),
+                     "pages": module["pages"]}
+                    for number, module in enumerate(srs.get("modules") or [], start=1)],
+    }
+    for key in ("non_functional_requirements", "data_model", "glossary",
+                "assumptions", "constraints", "external_interfaces",
+                "architecture", "traceability", "document_notes",
+                "document_control", "overview"):
+        if srs.get(key):
+            document[key] = srs[key]
+    return document
+
+
+def module_code(index: int) -> str:
+    return f"{index:02d}"
+
+
+def generate_full_srs(source_text: str, project_title: str = "", roles=None,
+                      progress=None) -> dict:
+    """Build the outline, then write every page. Returns modules with their pages."""
+    features = plan_features(source_text, project_title, roles)
+    print("FEATURES:", len(features))
+    modules = plan_module_names(source_text, project_title, roles, features)
+    if len(modules) < MIN_MODULES:
+        again = plan_module_names(source_text, project_title, roles, features)
+        if len(again) > len(modules):
+            modules = again
+    if not modules:
+        raise ValueError("the model returned no modules")
+
+    planned = []
+    taken = []
+    for module in modules:
+        sib = [x["name"] for x in modules if x is not module]
+        pages = plan_pages(module["name"], source_text, roles, taken, features, sib)
+        if not pages:
+            pages = plan_pages(module["name"], source_text, roles, taken, features, sib)
+        if not pages:
+            continue
+        module["pages"] = pages
+        taken.extend(pages)
+        planned.append(module)
+    if not planned:
+        raise ValueError("the model returned no pages")
+    modules = planned
+    modules = _dedupe(modules)
+    missing = _missing(features, modules)
+    if missing:
+        extra = []
+        for f in missing:
+            owner, score = _owner(f, modules)
+            if owner is None:
+                extra.append(f)
+            elif f not in owner["pages"]:
+                owner["pages"].append(f)
+        if extra:
+            modules.append({"name": "Application Settings", "code": "APP",
+                            "pages": list(extra)})
+        print("COVERAGE: added %d page(s): %s" % (len(missing), "; ".join(missing)))
+
+    total = sum(len(m["pages"]) for m in modules)
+    done = 0
+
+    for index, module in enumerate(modules, start=1):
+        code = module.get("code") or module_code(index)
+        written = []
+        for page_name in module["pages"]:
+            done += 1
+            print("PAGE %d/%d - %s / %s" % (done, total, module["name"], page_name))
+            if progress:
+                progress(done, total, module["name"], page_name)
+            try:
+                page = write_page(module["name"], page_name, code, source_text, roles)
+            except Exception as exc:  # keep the document going
+                print("PAGE ERROR:", repr(exc))
+                page = {
+                    "page_info": "",
+                    "purpose": "",
+                    "ui_components": [],
+                    "buttons": [],
+                    "validations": [],
+                    "functional_requirements": [],
+                    "user_flow": [],
+                    "business_rules": [],
+                    "api_requirements": [],
+                    "database": [],
+                    "error_messages": [],
+                    "success_message": "",
+                    "acceptance_criteria": [],
+                    "notes": ["This page could not be generated: " + str(exc)],
+                }
+            page["name"] = page_name
+            written.append(page)
+            time.sleep(PAUSE_SECONDS)
+        module["pages"] = written
+        _renumber(module)
+
+    document = build_document_sections(source_text, project_title, roles, modules)
+    result = {"project_name": project_title or "Project", "modules": modules}
+    result.update(document)
+    return result
+
+
+def _renumber(m):
+    """Number FR/BR codes once per module so a code never repeats inside it."""
+    c = str(m.get("code") or "").strip()
+    if not c:
+        return
+    i = j = 0
+    for p in m.get("pages") or []:
+        for x in p.get("functional_requirements") or []:
+            i += 1
+            x["id"] = "FR-%s-%02d" % (c, i)
+        for x in p.get("business_rules") or []:
+            j += 1
+            x["id"] = "BR-%s-%02d" % (c, j)
+
+
+def _block(title: str, value) -> list:
+    lines = [title]
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                lines.append(f"- {item['id']}: {item['text']}")
+            else:
+                lines.append(f"- {item}")
+    elif str(value or "").strip():
+        lines.append(str(value).strip())
+    if len(lines) == 1:
+        lines.append("-")
+    lines.append("")
+    return lines
+
+
+def _render_document_sections(document: dict) -> list:
+    """The document-level sections, as plain text, before the module blocks."""
+    nfrs = document.get("non_functional_requirements") or []
+    data_model = document.get("data_model") or {}
+    entities = data_model.get("entities") or []
+    glossary = document.get("glossary") or []
+    assumptions = document.get("assumptions") or []
+    constraints = document.get("constraints") or []
+    interfaces = document.get("external_interfaces") or []
+    architecture = document.get("architecture") or {}
+    notes = document.get("document_notes") or []
+    if not (nfrs or entities or glossary or assumptions or constraints or interfaces
+            or architecture.get("components") or notes):
+        return []
+
+    lines = ["", "=" * 60, "DOCUMENT-LEVEL REQUIREMENTS", "=" * 60]
+    missing = "- Not generated in this run - see Notes on this document below."
+    number = 0
+
+    number += 1
+    lines += ["", "%d. NON-FUNCTIONAL REQUIREMENTS" % number]
+    if nfrs:
+        for category, group in _nfr_groups(nfrs):
+            lines += ["", category]
+            for item in group:
+                lines.append("- %s: %s" % (item["id"], item["text"]))
+    else:
+        lines.append(missing)
+
+    number += 1
+    lines += ["", "%d. DATA MODEL" % number]
+    if entities:
+        for entity in entities:
+            lines += ["", "ENTITY " + entity["name"]]
+            if entity.get("fields"):
+                lines.append("  fields: " + ", ".join(entity["fields"]))
+            for relationship in entity.get("relationships") or []:
+                lines.append("  relationship: " + relationship)
+            sources = entity.get("sources") or []
+            if sources:
+                shown = "; ".join(sources[:4])
+                if len(sources) > 4:
+                    shown += " (+%d more pages)" % (len(sources) - 4)
+                lines.append("  used in: " + shown)
+        summary = data_model.get("erd_summary") or []
+        if summary:
+            lines += ["", "ERD SUMMARY"]
+            for item in summary:
+                lines.append("- " + item)
+    else:
+        lines.append(data_model.get("note") or "- No entity is named on any page.")
+
+    number += 1
+    lines += ["", "%d. GLOSSARY" % number]
+    if glossary:
+        for entry in glossary:
+            lines.append("- %s: %s" % (entry["term"], entry["definition"]))
+    else:
+        lines.append(missing)
+
+    number += 1
+    lines += ["", "%d. ASSUMPTIONS AND CONSTRAINTS" % number]
+    lines += ["", "Assumptions"]
+    lines += ["- " + item for item in assumptions] or [missing]
+    lines += ["", "Constraints"]
+    lines += ["- " + item for item in constraints] or [missing]
+
+    number += 1
+    lines += ["", "%d. EXTERNAL INTERFACES" % number]
+    if interfaces:
+        for entry in interfaces:
+            lines.append("- %s (%s): %s" % (entry["name"], entry["type"], entry["detail"]))
+    else:
+        lines.append(missing)
+
+    number += 1
+    lines += ["", "%d. ARCHITECTURE AND DEPLOYMENT" % number]
+    if architecture.get("overview"):
+        lines += ["", architecture["overview"]]
+    if architecture.get("components"):
+        lines += ["", "COMPONENTS"]
+        for component in architecture["components"]:
+            lines.append("- %s: %s" % (component["name"], component["responsibility"]))
+    if architecture.get("storage"):
+        lines += ["", "STORAGE MODEL"]
+        lines += ["- " + item for item in architecture["storage"]]
+    if architecture.get("deployment"):
+        lines += ["", "DEPLOYMENT"]
+        lines += ["- " + item for item in architecture["deployment"]]
+
+    if notes:
+        lines += ["", "NOTES ON THIS DOCUMENT"]
+        lines += ["- " + item for item in notes]
+
+    return lines
+
+
+def _render_traceability(document: dict) -> list:
+    """The traceability matrix, as plain text, after the module blocks."""
+    rows = document.get("traceability") or []
+    if not rows:
+        return []
+    lines = ["", "=" * 60, "REQUIREMENTS TRACEABILITY MATRIX", "=" * 60, ""]
+    lines.append("Every functional requirement, the module and page that carry it, "
+                 "and the acceptance criteria that prove it.")
+    for row in rows:
+        lines.append("")
+        lines.append("%s  [%s / %s]" % (row["requirement"], row["module"], row["page"]))
+        lines.append("  requirement: " + row["text"])
+        if row["basis"] == "none":
+            lines.append("  proves it:   NO ACCEPTANCE CRITERION ON THIS PAGE")
+        else:
+            for criterion in row["acceptance"]:
+                prefix = "  proves it:   " if row["basis"] == "matched" else "  proves it:   (page-level) "
+                lines.append(prefix + criterion)
+                prefix = "               "
+    return lines
+
+
+def render_srs(project_title: str, modules: list, document: dict = None) -> str:
+    """Render the generated modules as the plain-text SRS stored in the database.
+
+    ``document`` is the dict generate_full_srs returns (or build_document_sections).
+    Without it the output is exactly the per-page document it has always been.
+    """
+    document = document or {}
+    lines = [
+        "SOFTWARE REQUIREMENTS SPECIFICATION",
+        "",
+        project_title,
+        "",
+        "MODULES",
+    ]
+    for index, module in enumerate(modules, start=1):
+        lines.append(f"Module {module_code(index)} {module['name']}")
+
+    lines += _render_document_sections(document)
+
+    for index, module in enumerate(modules, start=1):
+        lines += ["", "=" * 60, f"Module {module_code(index)} {module['name']}", "=" * 60]
+        for page in module["pages"]:
+            lines += ["", f"PAGE: {page['name']}", ""]
+            lines += _block("1. Page Information", page["page_info"])
+            lines += _block("2. Purpose", page["purpose"])
+            lines += _block("3. UI Components", page["ui_components"])
+            lines += _block("4. Buttons", page["buttons"])
+            lines += _block("5. Validations", page["validations"])
+            lines += _block("6. Functional Requirements", page["functional_requirements"])
+            lines += _block("7. User Flow", page["user_flow"])
+            lines += _block("8. Business Rules", page["business_rules"])
+            lines += _block("9. API Requirements", page["api_requirements"])
+            lines += _block("10. Database", page["database"])
+            lines += _block("11. Error Messages", page["error_messages"])
+            lines += _block("12. Success Message", page["success_message"])
+            lines += _block("13. Acceptance Criteria", page["acceptance_criteria"])
+            lines += _block("14. Notes (Optional)", page["notes"])
+
+    lines += _render_traceability(document)
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def counts(modules: list) -> dict:
+    pages = sum(len(m["pages"]) for m in modules)
+    requirements = sum(
+        len(page["functional_requirements"]) for m in modules for page in m["pages"]
+    )
+    return {"modules": len(modules), "pages": pages, "requirements": requirements}
+
+
+def counts_document(srs: dict) -> dict:
+    """counts() plus the document-level totals, for the endpoint response."""
+    totals = counts((srs or {}).get("modules") or [])
+    totals["non_functional_requirements"] = len(
+        (srs or {}).get("non_functional_requirements") or [])
+    totals["entities"] = len(((srs or {}).get("data_model") or {}).get("entities") or [])
+    totals["traceability_rows"] = len((srs or {}).get("traceability") or [])
+    return totals
+# -*- coding: utf-8 -*-
+"""Render a Software Requirements Specification to PDF.
+
+    render_srs_pdf(doc, out_path) -> out_path
+
+Standard library and reportlab only; the Helvetica family is built in, so
+nothing is installed, read or templated at run time. The layout mirrors the
+Blueprint SRS: cover with a document-control table, contents with page
+numbers, one block per page carrying the fourteen numbered sections, and a
+footer with the document title and the page number.
+
+The document-level sections (non-functional requirements, data model, glossary,
+assumptions and constraints, external interfaces, architecture and deployment)
+render before the module blocks, and the traceability matrix renders after
+them. Every one of them is optional: a key that is absent or empty simply does
+not render, so an older document renders exactly as it did before.
+"""
+
+import datetime
+import re
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_JUSTIFY
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import cm
+from reportlab.platypus import (BaseDocTemplate, Frame, PageBreak, PageTemplate,
+                                Paragraph, Spacer, Table, TableStyle)
+from reportlab.platypus.tableofcontents import TableOfContents
+
+__all__ = ["render_srs_pdf"]
+
+# ----------------------------------------------------------------- palette
+_NAVY = colors.HexColor("#1B2A4A")
+_ACCENT = colors.HexColor("#2F5597")
+_GRID = colors.HexColor("#BFC7D5")
+_HEAD_BG = colors.HexColor("#E4E9F2")
+_LIGHT = colors.HexColor("#F5F7FB")
+_MUTED = colors.HexColor("#5A6478")
+_TEXT = colors.HexColor("#1A1F2B")
+
+_MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December"]
+
+_SECTIONS = [
+    "Page Information", "Purpose", "UI Components", "Buttons", "Validations",
+    "Functional Requirements", "User Flow", "Business Rules",
+    "API Requirements", "Database", "Error Messages", "Success Message",
+    "Acceptance Criteria", "Notes",
+]
+
+_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "WS", "HEAD", "OPTIONS"}
+
+
+# ----------------------------------------------------------------- helpers
+def _text(value):
+    """Coerce any value to a clean string; None and containers become ''."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return "; ".join(_text(v) for v in value)
+    if isinstance(value, dict):
+        return "; ".join("%s: %s" % (k, _text(v)) for k, v in value.items())
+    return str(value)
+
+
+def _items(value):
+    """Coerce any value to a list of entries (dicts kept as dicts)."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [v for v in value if v is not None and _text(v) != ""]
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    return [value]
+
+
+def _escape(text):
+    return _text(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _split_first(text, separators=(":",)):
+    """Split at the first separator, returning (head, tail)."""
+    raw = _text(text)
+    best = None
+    for sep in separators:
+        idx = raw.find(sep)
+        if idx > 0 and (best is None or idx < best[0]):
+            best = (idx, sep)
+    if best is None:
+        return "", raw
+    idx, sep = best
+    return raw[:idx].strip(), raw[idx + len(sep):].strip()
+
+
+def _slug(text, limit=28):
+    out = re.sub(r"[^A-Za-z0-9]+", "-", _text(text)).strip("-").upper()
+    if len(out) > limit:
+        out = out[:limit].rsplit("-", 1)[0]
+    return out or "PROJECT"
+
+
+class _Styles(object):
+    """Paragraph styles for every element of the document."""
+
+    def __init__(self):
+        self.cover_kicker = ParagraphStyle("ck", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=_ACCENT, spaceAfter=6)
+        self.cover_title = ParagraphStyle("ct", fontName="Helvetica-Bold", fontSize=32, leading=36, textColor=_NAVY, spaceAfter=6)
+        self.cover_title_small = ParagraphStyle("cts", fontName="Helvetica-Bold", fontSize=24, leading=28, textColor=_NAVY, spaceAfter=6)
+        self.cover_sub = ParagraphStyle("cs", fontName="Helvetica", fontSize=13, leading=17, textColor=colors.HexColor("#44506B"), spaceAfter=18)
+        self.h1 = ParagraphStyle("H1", fontName="Helvetica-Bold", fontSize=15, leading=18, textColor=_NAVY, spaceBefore=0, spaceAfter=8)
+        self.h1_plain = ParagraphStyle("H1P", fontName="Helvetica-Bold", fontSize=15, leading=18, textColor=_NAVY, spaceBefore=0, spaceAfter=8)
+        self.h2 = ParagraphStyle("H2", fontName="Helvetica-Bold", fontSize=12, leading=15, textColor=_ACCENT, spaceBefore=2, spaceAfter=6)
+        self.h3 = ParagraphStyle("H3", fontName="Helvetica-Bold", fontSize=8.8, leading=11, textColor=_NAVY, spaceBefore=7, spaceAfter=3)
+        self.body = ParagraphStyle("B", fontName="Helvetica", fontSize=8.6, leading=11.6, alignment=TA_JUSTIFY, textColor=_TEXT)
+        self.small = ParagraphStyle("S", fontName="Helvetica", fontSize=7.9, leading=10.4, textColor=_TEXT)
+        self.cell = ParagraphStyle("C", fontName="Helvetica", fontSize=7.9, leading=10.2, textColor=_TEXT)
+        self.cellb = ParagraphStyle("CB", fontName="Helvetica-Bold", fontSize=7.9, leading=10.2, textColor=_TEXT)
+        self.bullet = ParagraphStyle("BL", parent=self.body, leftIndent=11, bulletIndent=2, spaceAfter=1.5)
+        self.toc1 = ParagraphStyle("TOC1", fontName="Helvetica-Bold", fontSize=9.2, leading=13, textColor=_NAVY, spaceBefore=4)
+        self.toc2 = ParagraphStyle("TOC2", fontName="Helvetica", fontSize=8.4, leading=11, leftIndent=12, textColor=_TEXT)
+
+
+class _Doc(BaseDocTemplate):
+    def __init__(self, path, title, styles):
+        BaseDocTemplate.__init__(self, path, pagesize=A4, leftMargin=1.8 * cm, rightMargin=1.8 * cm,
+                                 topMargin=1.7 * cm, bottomMargin=1.6 * cm, title=title,
+                                 author="Blueprint", subject="Software Requirements Specification")
+        self.styles = styles
+        self.doc_title = title
+        frame = Frame(self.leftMargin, self.bottomMargin, self.width, self.height, id="body")
+        self.addPageTemplates([PageTemplate(id="main", frames=[frame], onPage=self._footer)])
+
+    def _footer(self, canv, doc):
+        canv.saveState()
+        canv.setStrokeColor(_GRID)
+        canv.setLineWidth(0.6)
+        y = 1.15 * cm
+        canv.line(1.8 * cm, y + 0.28 * cm, A4[0] - 1.8 * cm, y + 0.28 * cm)
+        canv.setFont("Helvetica", 7.4)
+        canv.setFillColor(_MUTED)
+        left = _text(self.doc_title)[:110]
+        canv.drawString(1.8 * cm, y, left)
+        canv.drawRightString(A4[0] - 1.8 * cm, y, "Page %d" % doc.page)
+        canv.restoreState()
+
+    def afterFlowable(self, flowable):
+        if isinstance(flowable, Paragraph):
+            name = flowable.style.name
+            if name == "H1":
+                self.notify("TOCEntry", (0, flowable.getPlainText(), self.page))
+            elif name == "H2":
+                self.notify("TOCEntry", (1, flowable.getPlainText(), self.page))
+
+
+# ----------------------------------------------------------------- tables
+def _grid(rows, widths, header=None, bold_first=False, styles=None):
+    data = []
+    if header:
+        data.append([Paragraph(_escape(h), styles.cellb) for h in header])
+    for row in rows:
+        cells = []
+        for i, value in enumerate(row):
+            bold = bold_first and i == 0 and not header
+            cells.append(Paragraph(_escape(value), styles.cellb if bold else styles.cell))
+        data.append(cells)
+    table = Table(data, colWidths=widths, repeatRows=1 if header else 0)
+    commands = [("GRID", (0, 0), (-1, -1), 0.4, _GRID),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.6)]
+    if header:
+        commands.append(("BACKGROUND", (0, 0), (-1, 0), _HEAD_BG))
+    elif bold_first:
+        commands.append(("BACKGROUND", (0, 0), (0, -1), _LIGHT))
+    table.setStyle(TableStyle(commands))
+    return table
+
+
+def _kv_rows(value):
+    """Page information: string, dict, list of pairs, or list of strings."""
+    if isinstance(value, dict):
+        return [(_text(k), _text(v)) for k, v in value.items()]
+    if isinstance(value, (list, tuple)):
+        rows = []
+        for entry in value:
+            if isinstance(entry, dict):
+                rows.append((_text(entry.get("label", "")), _text(entry.get("value", ""))))
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                rows.append((_text(entry[0]), _text(entry[1])))
+            else:
+                head, tail = _split_first(entry)
+                rows.append((head, tail) if head else ("Description", _text(entry)))
+        return rows
+    text = _text(value)
+    if not text:
+        return []
+    return [("Page information", text)]
+
+
+def _button_rows(value):
+    rows = []
+    for entry in _items(value):
+        if isinstance(entry, dict):
+            rows.append((_text(entry.get("label") or entry.get("name") or entry.get("button")),
+                         _text(entry.get("action") or entry.get("description"))))
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            rows.append((_text(entry[0]), _text(entry[1])))
+        else:
+            head, tail = _split_first(entry)
+            rows.append((head, tail) if head else (_text(entry), ""))
+    return rows
+
+
+def _validation_rows(value):
+    rows = []
+    for entry in _items(value):
+        if isinstance(entry, dict):
+            field = _text(entry.get("field") or entry.get("name"))
+            rule = _text(entry.get("rule") or entry.get("validation") or entry.get("text"))
+            message = _text(entry.get("message") or entry.get("error"))
+            rows.append((field, rule, message))
+        elif isinstance(entry, (list, tuple)):
+            cells = [_text(c) for c in entry] + ["", "", ""]
+            rows.append((cells[0], cells[1], cells[2]))
+        else:
+            head, tail = _split_first(entry)
+            if head and tail:
+                rows.append((head, tail, ""))
+            else:
+                rows.append(("Validation", _text(entry), ""))
+    return rows
+
+
+def _coded_rows(value):
+    rows = []
+    for entry in _items(value):
+        if isinstance(entry, dict):
+            rows.append((_text(entry.get("id") or entry.get("code")), _text(entry.get("text") or entry.get("rule"))))
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            rows.append((_text(entry[0]), _text(entry[1])))
+        else:
+            head, tail = _split_first(entry)
+            rows.append((head, tail) if head else ("", _text(entry)))
+    return rows
+
+
+def _api_rows(value):
+    rows = []
+    for entry in _items(value):
+        if isinstance(entry, dict):
+            method = _text(entry.get("method"))
+            path = _text(entry.get("endpoint") or entry.get("path"))
+            rows.append((method, path, _text(entry.get("purpose") or entry.get("description"))))
+            continue
+        raw = _text(entry)
+        method, rest = "", raw
+        first = raw.split(" ", 1)
+        if len(first) == 2 and first[0].upper() in _HTTP_METHODS:
+            method, rest = first[0].upper(), first[1]
+        endpoint, purpose = rest, ""
+        if " - " in rest:
+            endpoint, purpose = rest.split(" - ", 1)
+        elif ": " in rest:
+            endpoint, purpose = rest.split(": ", 1)
+        rows.append((method, endpoint.strip(), purpose.strip()))
+    return rows
+
+
+def _pair_rows(value):
+    rows = []
+    for entry in _items(value):
+        if isinstance(entry, dict):
+            rows.append((_text(entry.get("name") or entry.get("entity") or entry.get("condition")),
+                         _text(entry.get("fields") or entry.get("detail") or entry.get("message"))))
+        else:
+            head, tail = _split_first(entry, (":", " -> ", "->"))
+            rows.append((head, tail) if head else ("", _text(entry)))
+    return rows
+
+
+# ------------------------------------------------- document-level sections
+_NFR_ORDER = ["Performance", "Security", "Reliability", "Usability",
+              "Compatibility", "Maintainability", "Scalability", "Accessibility"]
+
+
+def _nfr_groups(value):
+    """(category, [(id, text)]) in category order, for the grouped tables."""
+    groups, order = {}, []
+    for entry in _items(value):
+        if isinstance(entry, dict):
+            code = _text(entry.get("id") or entry.get("code"))
+            text = _text(entry.get("text") or entry.get("requirement"))
+            category = _text(entry.get("category")) or "General"
+        else:
+            code, text = _split_first(entry)
+            category = "General"
+        if not text:
+            continue
+        if category not in groups:
+            groups[category] = []
+            order.append(category)
+        groups[category].append((code, text))
+    order.sort(key=lambda c: (_NFR_ORDER.index(c) if c in _NFR_ORDER
+                              else len(_NFR_ORDER), c))
+    return [(category, groups[category]) for category in order]
+
+
+def _bullets_or_note(value, styles, note):
+    entries = _items(value)
+    if not entries:
+        return [Paragraph(_escape(note), styles.small)] if note else []
+    return [Paragraph(_escape(entry), styles.bullet, bulletText="\u2022")
+            for entry in entries]
+
+
+def _data_model_flow(doc, styles, width):
+    model = doc.get("data_model") if isinstance(doc.get("data_model"), dict) else {}
+    entities = [e for e in _items(model.get("entities")) if isinstance(e, dict)]
+    if not entities:
+        return None
+    flow = [Paragraph(_escape(
+        "Every entity the page Database sections name, consolidated in one place. The "
+        "source column says which page named it."), styles.body), Spacer(1, 5)]
+    summary = _items(model.get("erd_summary"))
+    if summary:
+        flow.append(Paragraph("ERD summary", styles.h3))
+        flow.extend(_bullets_or_note(summary, styles, ""))
+        flow.append(Spacer(1, 5))
+    flow.append(Paragraph("Entities and fields", styles.h3))
+    flow.append(_grid(
+        [(_text(e.get("name")), _text(e.get("fields")), _text(e.get("relationships")),
+          _sources_cell(e.get("sources"))) for e in entities],
+        [3.0 * cm, 5.4 * cm, 4.6 * cm, width - 13.0 * cm],
+        header=["Entity", "Key fields", "Relationships", "Used in"], styles=styles))
+    return flow
+
+
+def _architecture_flow(value, styles, width):
+    arch = value if isinstance(value, dict) else {}
+    flow = []
+    overview = _text(arch.get("overview"))
+    if overview:
+        flow += [Paragraph(_escape(overview), styles.body), Spacer(1, 5)]
+    components = [c for c in _items(arch.get("components")) if isinstance(c, dict)]
+    if components:
+        flow.append(Paragraph("Components", styles.h3))
+        flow.append(_grid([(_text(c.get("name")), _text(c.get("responsibility")))
+                           for c in components],
+                          [4.6 * cm, width - 4.6 * cm],
+                          header=["Component", "Responsibility"], styles=styles))
+        flow.append(Spacer(1, 5))
+    if _items(arch.get("storage")):
+        flow.append(Paragraph("Storage model", styles.h3))
+        flow.extend(_bullets_or_note(arch.get("storage"), styles, ""))
+        flow.append(Spacer(1, 5))
+    if _items(arch.get("deployment")):
+        flow.append(Paragraph("Deployment", styles.h3))
+        flow.extend(_bullets_or_note(arch.get("deployment"), styles, ""))
+    return flow or None
+
+
+def _sources_cell(value, limit=3):
+    """The pages that named an entity, capped so the column stays readable."""
+    items = _items(value)
+    if len(items) <= limit:
+        return _text(items)
+    return "; ".join(items[:limit]) + " (+%d more)" % (len(items) - limit)
+
+
+def _trace_rows(value):
+    rows = []
+    for entry in _items(value):
+        if not isinstance(entry, dict):
+            continue
+        criteria = _text(entry.get("acceptance") or entry.get("criteria"))
+        if entry.get("basis") == "page" and criteria:
+            criteria = "(page-level) " + criteria
+        rows.append((_text(entry.get("requirement")), _text(entry.get("module")),
+                     _text(entry.get("page")),
+                     criteria or "No acceptance criterion on this page"))
+    return rows
+
+
+def _document_sections(doc, styles, width):
+    """(title, flow) for each document-level section that has content."""
+    sections = []
+
+    nfrs = _items(doc.get("non_functional_requirements"))
+    if nfrs:
+        flow = [Paragraph(_escape(
+            "Requirements that apply to the product as a whole rather than to one page, "
+            "grouped by category. Each one states a bound a tester can check."),
+            styles.body), Spacer(1, 5)]
+        for category, rows in _nfr_groups(nfrs):
+            flow.append(Paragraph(_escape(category), styles.h3))
+            flow.append(_grid(rows, [2.0 * cm, width - 2.0 * cm],
+                              header=["ID", "Requirement"], styles=styles))
+            flow.append(Spacer(1, 4))
+        sections.append(("Non-Functional Requirements", flow))
+
+    data_model = _data_model_flow(doc, styles, width)
+    if data_model:
+        sections.append(("Data Model", data_model))
+
+    glossary = [g for g in _items(doc.get("glossary")) if isinstance(g, dict)]
+    if glossary:
+        flow = [Paragraph(_escape(
+            "The domain and technical terms this specification uses, so a reader who "
+            "was not in the meetings can follow it."), styles.body), Spacer(1, 5)]
+        flow.append(_grid([(_text(g.get("term")), _text(g.get("definition")))
+                           for g in glossary],
+                          [4.2 * cm, width - 4.2 * cm],
+                          header=["Term", "Definition"], styles=styles))
+        sections.append(("Glossary", flow))
+
+    assumptions = _items(doc.get("assumptions"))
+    constraints = _items(doc.get("constraints"))
+    if assumptions or constraints:
+        flow = [Paragraph("Assumptions", styles.h3)]
+        flow.extend(_bullets_or_note(assumptions, styles,
+                                     "No assumption was recorded for this document."))
+        flow += [Spacer(1, 6), Paragraph("Constraints", styles.h3)]
+        flow.extend(_bullets_or_note(constraints, styles,
+                                     "No constraint was recorded for this document."))
+        sections.append(("Assumptions and Constraints", flow))
+
+    interfaces = [i for i in _items(doc.get("external_interfaces")) if isinstance(i, dict)]
+    if interfaces:
+        flow = [Paragraph(_escape(
+            "What this product talks to, and what crosses the boundary in each "
+            "direction."), styles.body), Spacer(1, 5)]
+        flow.append(_grid([(_text(i.get("name")), _text(i.get("type")), _text(i.get("detail")))
+                           for i in interfaces],
+                          [4.4 * cm, 3.4 * cm, width - 7.8 * cm],
+                          header=["Interface", "Type", "What crosses it"], styles=styles))
+        sections.append(("External Interfaces", flow))
+
+    architecture = _architecture_flow(doc.get("architecture"), styles, width)
+    if architecture:
+        sections.append(("Architecture and Deployment", architecture))
+
+    return sections
+
+
+# ----------------------------------------------------------------- blocks
+def _heading(number, title, styles):
+    return Paragraph(_escape("%d. %s" % (number, title)), styles.h3)
+
+
+def _bullets(value, styles):
+    return [Paragraph(_escape(e), styles.bullet, bulletText="\u2022") for e in _items(value)]
+
+
+def _paragraphs(value, styles):
+    out = []
+    for entry in _items(value):
+        out += [Paragraph(_escape(entry), styles.small), Spacer(1, 1.5)]
+    return out
+
+
+def _page_block(page, number, styles, width):
+    flow = [Paragraph(_escape("%s %s" % (number, _text(page.get("name")))), styles.h2)]
+
+    flow.append(_heading(1, _SECTIONS[0], styles))
+    info = _kv_rows(page.get("page_info"))
+    if info:
+        flow.append(_grid(info, [3.4 * cm, width - 3.4 * cm], styles=styles, bold_first=True))
+
+    flow.append(_heading(2, _SECTIONS[1], styles))
+    purpose = _text(page.get("purpose"))
+    if purpose:
+        flow.append(Paragraph(_escape(purpose), styles.body))
+
+    flow.append(_heading(3, _SECTIONS[2], styles))
+    flow.extend(_bullets(page.get("ui_components"), styles))
+
+    flow.append(_heading(4, _SECTIONS[3], styles))
+    buttons = _button_rows(page.get("buttons"))
+    if buttons:
+        flow.append(_grid(buttons, [4.3 * cm, width - 4.3 * cm], header=["Button", "Action"], styles=styles))
+
+    flow.append(_heading(5, _SECTIONS[4], styles))
+    validations = _validation_rows(page.get("validations"))
+    if validations:
+        three = any(row[2] for row in validations)
+        if three:
+            flow.append(_grid(validations, [3.4 * cm, 7.4 * cm, width - 10.8 * cm],
+                              header=["Field", "Rule", "Message"], styles=styles))
+        else:
+            flow.append(_grid([(row[0], row[1]) for row in validations],
+                              [3.4 * cm, width - 3.4 * cm], header=["Field", "Rule"], styles=styles))
+
+    flow.append(_heading(6, _SECTIONS[5], styles))
+    requirements = _coded_rows(page.get("functional_requirements"))
+    if requirements:
+        flow.append(_grid(requirements, [2.6 * cm, width - 2.6 * cm], header=["ID", "Requirement"], styles=styles))
+
+    flow.append(_heading(7, _SECTIONS[6], styles))
+    flow.extend(_paragraphs(page.get("user_flow"), styles))
+
+    flow.append(_heading(8, _SECTIONS[7], styles))
+    rules = _coded_rows(page.get("business_rules"))
+    if rules:
+        flow.append(_grid(rules, [2.6 * cm, width - 2.6 * cm], header=["ID", "Rule"], styles=styles))
+
+    flow.append(_heading(9, _SECTIONS[8], styles))
+    apis = _api_rows(page.get("api_requirements"))
+    if apis:
+        if any(row[0] for row in apis):
+            flow.append(_grid(apis, [1.6 * cm, 6.5 * cm, width - 8.1 * cm],
+                              header=["Method", "Endpoint", "Purpose"], styles=styles))
+        else:
+            flow.append(_grid([(row[1], row[2]) for row in apis], [6.8 * cm, width - 6.8 * cm],
+                              header=["Endpoint", "Purpose"], styles=styles))
+
+    flow.append(_heading(10, _SECTIONS[9], styles))
+    database = _pair_rows(page.get("database"))
+    if database:
+        flow.append(_grid(database, [3.2 * cm, width - 3.2 * cm], header=["Entity", "Key fields"], styles=styles))
+
+    flow.append(_heading(11, _SECTIONS[10], styles))
+    errors = _pair_rows(page.get("error_messages"))
+    if errors:
+        flow.append(_grid(errors, [5.6 * cm, width - 5.6 * cm], header=["Condition", "Message"], styles=styles))
+
+    flow.append(_heading(12, _SECTIONS[11], styles))
+    flow.extend(_bullets(page.get("success_message"), styles))
+
+    flow.append(_heading(13, _SECTIONS[12], styles))
+    flow.extend(_bullets(page.get("acceptance_criteria"), styles))
+
+    flow.append(_heading(14, _SECTIONS[13], styles))
+    flow.extend(_bullets(page.get("notes"), styles))
+
+    flow.append(PageBreak())
+    return flow
+
+
+def _doc_control(doc, title):
+    today = datetime.date.today()
+    date_text = "%d %s %d" % (today.day, _MONTHS[today.month - 1], today.year)
+    rows = doc.get("document_control")
+    if isinstance(rows, dict):
+        return [(_text(k), _text(v)) for k, v in rows.items()]
+    if isinstance(rows, (list, tuple)) and rows:
+        out = []
+        for entry in rows:
+            if isinstance(entry, dict):
+                out.append((_text(entry.get("label")), _text(entry.get("value"))))
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                out.append((_text(entry[0]), _text(entry[1])))
+        if out:
+            return out
+    return [
+        ("Document ID", _text(doc.get("document_id")) or "SRS-%s" % _slug(title)),
+        ("Version", _text(doc.get("version")) or "1.0"),
+        ("Status", _text(doc.get("status")) or "Issued for review"),
+        ("Date", _text(doc.get("date")) or date_text),
+        ("Product", title),
+        ("Prepared by", _text(doc.get("prepared_by")) or "Project team"),
+        ("Organisation", _text(doc.get("organisation")) or ""),
+        ("Intended audience", _text(doc.get("audience")) or "Project team, academic supervisor, department"),
+        ("Classification", _text(doc.get("classification")) or "Internal"),
+        ("Change record", _text(doc.get("change_record")) or "1.0 - first issue"),
+    ]
+
+
+def _story(doc, styles, width):
+    title = _text(doc.get("project_title")) or "Software Requirements Specification"
+    modules = [m for m in _items(doc.get("modules")) if isinstance(m, dict)]
+    flow = []
+
+    flow.append(Spacer(1, 1.2 * cm))
+    flow.append(Paragraph(_escape(_text(doc.get("kicker")) or "SOFTWARE REQUIREMENTS SPECIFICATION"),
+                          styles.cover_kicker))
+    title_style = styles.cover_title if len(title) <= 42 else styles.cover_title_small
+    flow.append(Paragraph(_escape(title), title_style))
+    subtitle = _text(doc.get("subtitle"))
+    if subtitle:
+        flow.append(Paragraph(_escape(subtitle), styles.cover_sub))
+    else:
+        flow.append(Spacer(1, 0.2 * cm))
+    abstract = _text(doc.get("abstract"))
+    if abstract:
+        flow.append(Paragraph(_escape(abstract), styles.body))
+        flow.append(Spacer(1, 0.5 * cm))
+    flow.append(_grid(_doc_control(doc, title), [3.6 * cm, width - 3.6 * cm],
+                      header=["Field", "Value"], styles=styles))
+    flow.append(PageBreak())
+
+    flow.append(Paragraph("Contents", styles.h1_plain))
+    toc = TableOfContents()
+    toc.levelStyles = [styles.toc1, styles.toc2]
+    toc.dotsMinLevel = 0
+    flow.append(toc)
+    flow.append(PageBreak())
+
+    total_pages = sum(len(_items(m.get("pages"))) for m in modules)
+    flow.append(Paragraph("1. Introduction", styles.h1))
+    flow.append(Paragraph(_escape(
+        "This document specifies the software requirements for %s. It is organised as %d module(s) and %d page "
+        "block(s). Every page block carries the same fourteen sections in the same order: Page Information, "
+        "Purpose, UI Components, Buttons, Validations, Functional Requirements, User Flow, Business Rules, "
+        "API Requirements, Database, Error Messages, Success Message, Acceptance Criteria and Notes. Functional "
+        "requirements are coded FR-<MODULE>-nn and business rules BR-<MODULE>-nn, so a requirement can be traced "
+        "to the page and the rule that constrains it." % (title, len(modules), total_pages)), styles.body))
+    flow.append(Spacer(1, 6))
+
+    overview = doc.get("overview")
+    if overview:
+        for entry in _items(overview):
+            flow.append(Paragraph(_escape(entry), styles.body))
+            flow.append(Spacer(1, 4))
+
+    notes = _items(doc.get("document_notes"))
+    if notes:
+        flow.append(Paragraph("Notes on this document", styles.h3))
+        flow.extend(_bullets_or_note(notes, styles, ""))
+    flow.append(PageBreak())
+
+    number = 2
+    for section_title, section_flow in _document_sections(doc, styles, width):
+        flow.append(Paragraph(_escape("%d. %s" % (number, section_title)), styles.h1))
+        flow.extend(section_flow)
+        flow.append(PageBreak())
+        number += 1
+
+    flow.append(Paragraph(_escape("%d. Modules and Pages" % number), styles.h1))
+    number += 1
+    rows = []
+    for index, module in enumerate(modules, start=1):
+        rows.append((str(index), _text(module.get("name")), str(len(_items(module.get("pages"))))))
+    if rows:
+        flow.append(_grid(rows, [1.3 * cm, width - 3.5 * cm, 2.2 * cm],
+                          header=["No.", "Module", "Pages"], styles=styles))
+    flow.append(PageBreak())
+
+    for module_index, module in enumerate(modules, start=1):
+        name = _text(module.get("name")) or "Module %02d" % module_index
+        flow.append(Paragraph(_escape(name), styles.h1))
+        intro = _text(module.get("intro")) or _text(module.get("description"))
+        if intro:
+            flow.append(Paragraph(_escape(intro), styles.body))
+            flow.append(Spacer(1, 4))
+        pages = [p for p in _items(module.get("pages")) if isinstance(p, dict)]
+        if pages:
+            flow.append(Spacer(1, 6))
+            flow.append(_grid([(_text(p.get("name")),) for p in pages], [width],
+                              header=["Pages in this module"], styles=styles))
+        flow.append(PageBreak())
+        for page_index, page in enumerate(pages, start=1):
+            flow.extend(_page_block(page, "%d.%d" % (module_index, page_index), styles, width))
+
+    trace = _trace_rows(doc.get("traceability"))
+    if trace:
+        flow.append(Paragraph(_escape("%d. Requirements Traceability Matrix" % number), styles.h1))
+        number += 1
+        flow.append(Paragraph(_escape(
+            "Every functional requirement with the module and page that carry it and the "
+            "acceptance criteria that prove it, so a reader can trace a requirement to its "
+            "test. A row that reads (page-level) is proved by the criteria of its page; a "
+            "row that reads No acceptance criterion on this page has nothing in the "
+            "document that proves it yet."), styles.body))
+        flow.append(Spacer(1, 6))
+        flow.append(_grid(trace, [2.2 * cm, 3.1 * cm, 3.5 * cm, width - 8.8 * cm],
+                          header=["ID", "Module", "Page", "Acceptance criteria"],
+                          styles=styles))
+        flow.append(PageBreak())
+
+    issues = _coded_rows(doc.get("open_issues"))
+    if issues:
+        flow.append(Paragraph("Appendix A - Open Issues", styles.h1))
+        flow.append(Paragraph(_escape(
+            "Each item is a decision the source material does not make. No requirement in this document "
+            "invents an answer."), styles.body))
+        flow.append(Spacer(1, 6))
+        flow.append(_grid(issues, [1.7 * cm, width - 1.7 * cm], header=["ID", "Open issue"], styles=styles))
+
+    return flow
+
+
+def render_srs_pdf(doc, out_path):
+    """Render the specification described by ``doc`` to ``out_path``.
+
+    Missing keys are treated as empty; a page with an empty list keeps the
+    section heading and prints no body. Returns ``out_path``.
+    """
+    doc = doc or {}
+    styles = _Styles()
+    title = _text(doc.get("project_title")) or "Software Requirements Specification"
+    template = _Doc(out_path, "%s - Software Requirements Specification" % title, styles)
+    width = template.width
+    template.multiBuild(_story(doc, styles, width))
+    return out_path

@@ -106,10 +106,11 @@ def generate_project_tasks(project_id: int, db: Session = Depends(get_db)):
         db.query(ProjectModule)
         .filter(ProjectModule.project_id == project_id)
         .filter(ProjectModule.status != "Rejected")
+        .filter(ProjectModule.status != "AI-Generated")
         .all()
     )
     if not modules:
-        raise HTTPException(status_code=400, detail="Generate modules first")
+        raise HTTPException(status_code=400, detail="Accept the modules you want first, then generate their tasks")
 
     roles = project_roles(project)
     items = generate_tasks(
@@ -269,6 +270,8 @@ def regenerate_module_tasks(project_id: int, module_id: int, db: Session = Depen
     )
     if not module or module.status == "Rejected":
         raise HTTPException(status_code=404, detail="Module not found or rejected")
+    if module.status == "AI-Generated":
+        raise HTTPException(status_code=400, detail="Accept this module before generating its tasks")
 
     roles = project_roles(project)
     items = generate_tasks(
