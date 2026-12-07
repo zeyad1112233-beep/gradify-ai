@@ -8,6 +8,7 @@ from app.database import get_db
 from app.models import Project, ProjectTask, RoadmapOverride
 from app.schemas import RoadmapOut, RoadmapTaskUpdate
 from app.services.roadmap import build_roadmap, enrich
+from app.services.gantt_svg import build_gantt_svg
 from app.services.roadmap_pdf import build_roadmap_pdf
 
 router = APIRouter(prefix="/api/v1/projects", tags=["Roadmap"])
@@ -127,6 +128,71 @@ def reset_task_dates(project_id: int, task_id: int, db: Session = Depends(get_db
     return {"task_id": task_id, "manual": False}
 
 
+@router.get("/{project_id}/roadmap/saved")
+def get_saved_roadmap(project_id: int, db: Session = Depends(get_db)):
+    rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
+    if not rm:
+        raise HTTPException(status_code=404, detail="No roadmap generated yet")
+    rows = db.query(_MS).filter(_MS.roadmap_id == rm.id).order_by(_MS.id).all()
+    schedule = []
+    try:
+        _, data = build_data(
+            project_id,
+            rm.start_date.date() if rm.start_date else date.today(),
+            rm.end_date.date() if rm.end_date else None,
+            db,
+        )
+        schedule = [
+            {
+                "task_id": i.get("task_id"),
+                "title": i.get("title"),
+                "module_id": i.get("module_id"),
+                "role": i.get("role"),
+                "start_day": i.get("start_day"),
+                "end_day": i.get("end_day"),
+                "start_date": i.get("start_date"),
+                "end_date": i.get("end_date"),
+                "estimate_hours": i.get("estimate_hours"),
+                "is_critical": i.get("is_critical"),
+                "manual": i.get("manual", False),
+            }
+            for i in data.get("items", [])
+        ]
+    except HTTPException:
+        schedule = []
+    return {
+        "roadmap_id": rm.id,
+        "status": rm.status,
+        "start_date": rm.start_date,
+        "end_date": rm.end_date,
+        "estimated_duration": rm.estimated_duration,
+        "milestones": [
+            {"id": r.id, "name": r.name, "due_date": r.due_date, "status": r.status}
+            for r in rows
+        ],
+        "tasks": schedule,
+    }
+
+
+@router.get("/{project_id}/roadmap/export-gantt")
+def export_roadmap_gantt(
+    project_id: int,
+    start_date: date | None = None,
+    deadline: date | None = None,
+    db: Session = Depends(get_db),
+):
+    project, data = build_data(project_id, start_date or date.today(), deadline, db)
+    name = getattr(project, "title", None) or getattr(project, "name", None) or "Project " + str(project_id)
+    svg = build_gantt_svg(data, name)
+    return Response(
+        content=svg,
+        media_type="image/svg+xml",
+        headers={
+            "Content-Disposition": 'attachment; filename="gantt_project_' + str(project_id) + '.svg"'
+        },
+    )
+
+
 @router.get("/{project_id}/roadmap/export")
 def export_roadmap(
     project_id: int,
@@ -198,35 +264,6 @@ def generate_roadmap(
         "milestones": [{"id": r.id, "name": r.name, "due_date": r.due_date, "status": r.status} for r in saved],
         "conflicts": conflicts,
     }
-
-
-@router.get("/{project_id}/roadmap/saved")
-def get_saved_roadmap(project_id: int, db: Session = Depends(get_db)):
-    rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
-    if not rm:
-        raise HTTPException(status_code=404, detail="No roadmap generated yet")
-    rows = db.query(_MS).filter(_MS.roadmap_id == rm.id).order_by(_MS.due_date).all()
-    return {
-        "roadmap_id": rm.id,
-        "start_date": rm.start_date,
-        "end_date": rm.end_date,
-        "estimated_duration": rm.estimated_duration,
-        "status": rm.status,
-        "milestones": [{"id": r.id, "name": r.name, "due_date": r.due_date, "status": r.status} for r in rows],
-    }
-
-
-@router.patch("/{project_id}/roadmap/saved")
-def approve_saved_roadmap(project_id: int, payload: dict, db: Session = Depends(get_db)):
-    rm = db.query(_RM).filter(_RM.project_id == project_id).order_by(_RM.id.desc()).first()
-    if not rm:
-        raise HTTPException(status_code=404, detail="No roadmap generated yet")
-    status = str(payload.get("status") or "Approved").strip()
-    if status not in ("Approved", "Pending"):
-        raise HTTPException(status_code=400, detail="Status must be Approved or Pending")
-    rm.status = status
-    db.commit()
-    return {"roadmap_id": rm.id, "status": rm.status}
 
 
 def _add_ms(project_id, payload, db):

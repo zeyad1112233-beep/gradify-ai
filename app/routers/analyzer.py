@@ -32,6 +32,9 @@ def analyze_project(project_id: int, db: Session = Depends(get_db)):
         srs_id=srs.id,
         summary=result["summary"],
         requirements=json.dumps(result["requirements"]),
+        overview=result.get("overview") or None,
+        objectives=json.dumps(result.get("objectives") or []),
+        scope=json.dumps(result.get("scope") or []),
     )
     db.add(analysis)
     db.commit()
@@ -42,6 +45,9 @@ def analyze_project(project_id: int, db: Session = Depends(get_db)):
         project_id=analysis.project_id,
         srs_id=analysis.srs_id,
         summary=analysis.summary,
+        overview=analysis.overview,
+        objectives=json.loads(analysis.objectives or "[]"),
+        scope=json.loads(analysis.scope or "[]"),
         requirements=result["requirements"],
         created_at=analysis.created_at,
     )
@@ -76,6 +82,9 @@ def edit_analysis(project_id: int, body: AnalysisUpdate, db: Session = Depends(g
         project_id=analysis.project_id,
         srs_id=analysis.srs_id,
         summary=analysis.summary,
+        overview=analysis.overview,
+        objectives=json.loads(analysis.objectives or "[]"),
+        scope=json.loads(analysis.scope or "[]"),
         requirements=json.loads(analysis.requirements or "[]"),
         created_at=analysis.created_at,
     )

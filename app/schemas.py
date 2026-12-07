@@ -44,6 +44,9 @@ class AnalysisOut(BaseModel):
     project_id: int
     srs_id: int
     summary: str | None = None
+    overview: str | None = None
+    objectives: list[str] = []
+    scope: list[str] = []
     requirements: list[str]
     created_at: datetime
 

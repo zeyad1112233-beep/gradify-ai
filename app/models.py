@@ -44,6 +44,10 @@ class ProjectAnalysis(Base):
     srs_id = Column(Integer, ForeignKey("srs_documents.id"), nullable=False)
     summary = Column(Text, nullable=True)
     requirements = Column(Text, nullable=True)
+    # additions (SRS 2-FR-01: overview, objectives and scope are separate outputs)
+    overview = Column(Text, nullable=True)
+    objectives = Column(Text, nullable=True)
+    scope = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 

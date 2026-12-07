@@ -1,10 +1,10 @@
 import os
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models import Project, SRSDocument
 from app.schemas import SRSOut
 from app.services.text_extractor import extract_text
@@ -17,7 +17,12 @@ MAX_SIZE = 25 * 1024 * 1024
 
 
 @router.post("/{project_id}/srs", response_model=SRSOut, status_code=201)
-async def upload_srs(project_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def upload_srs(
+    project_id: int,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -41,12 +46,58 @@ async def upload_srs(project_id: int, file: UploadFile = File(...), db: Session 
         file_name=file.filename,
         file_path=path,
         file_size=len(content),
-        extracted_text=extract_text(path, ext),
+        status="PROCESSING",
     )
     db.add(doc)
     db.commit()
     db.refresh(doc)
+    background_tasks.add_task(_extract_async, doc.id, path, ext)
     return doc
+
+
+def _extract_async(doc_id: int, path: str, ext: str) -> None:
+    """Extract the SRS text after the upload response so the UI can poll (1-FR-03)."""
+    db = SessionLocal()
+    try:
+        doc = db.query(SRSDocument).filter(SRSDocument.id == doc_id).first()
+        if not doc:
+            return
+        try:
+            text = extract_text(path, ext)
+            doc.extracted_text = text
+            doc.status = "READY" if (text or "").strip() else "EMPTY"
+        except Exception as e:
+            doc.status = "FAILED"
+            print("SRS EXTRACT ERROR:", repr(e))
+        db.commit()
+        if doc.status == "READY":
+            try:
+                from app.services.rag import rebuild_chunks
+                rebuild_chunks(db, doc.project_id)
+            except Exception as e:
+                print("CHUNKS ERROR:", repr(e))
+    finally:
+        db.close()
+
+
+@router.get("/{project_id}/srs/{srs_id}/status")
+def srs_status(project_id: int, srs_id: int, db: Session = Depends(get_db)):
+    doc = (
+        db.query(SRSDocument)
+        .filter(SRSDocument.id == srs_id, SRSDocument.project_id == project_id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="SRS not found")
+    st = doc.status or "UPLOADED"
+    return {
+        "id": doc.id,
+        "file_name": doc.file_name,
+        "status": st,
+        "progress": 100 if st in ("READY", "FAILED", "EMPTY") else 0,
+        "characters": len(doc.extracted_text or ""),
+        "version": doc.version,
+    }
 
 
 @router.get("/{project_id}/srs/{srs_id}/text")

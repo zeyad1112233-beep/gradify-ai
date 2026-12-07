@@ -142,6 +142,11 @@ def analyze_with_llm(text: str) -> dict:
     requirements: list[str] = []
     seen: set[str] = set()
     summaries: list[str] = []
+    overviews: list[str] = []
+    objectives: list[str] = []
+    scopes: list[str] = []
+    seen_obj: set[str] = set()
+    seen_scope: set[str] = set()
 
     for index, section in enumerate(chunks, start=1):
         print("CHUNK %d/%d LENGTH: %d" % (index, len(chunks), len(section)))
@@ -151,8 +156,12 @@ def analyze_with_llm(text: str) -> dict:
             "not merge similar ones. Cover all features in the text (for example "
             "Upload SRS, Project Analyzer, Generated Modules, Generated Tasks, "
             "Roadmap, Chat Assistant, Meeting Summary, Recommendations). "
-            "Return ONLY valid JSON with three keys: "
-            '"summary" (3 to 4 sentences about the whole module), '
+            "Return ONLY valid JSON with six keys: "
+            '"overview" (1 to 2 sentences: what this part of the system is), '
+            '"objectives" (a list of 3 to 6 short strings: what it must achieve), '
+            '"scope" (a list of 3 to 6 short strings: what is inside this module '
+            "and what is explicitly outside it), "
+            "summary: 3 to 4 sentences about the whole module. overview: 1 to 2 sentences saying what this part of the system is. objectives: a list of 3 to 6 short strings. scope: a list of 3 to 6 short strings, what is inside this module and what is outside it. "
             '"functional" (a list of strings: what the system must DO) and '
             '"non_functional" (a list of strings: quality attributes such as '
             "performance, security, usability, reliability or capacity, keeping "
@@ -174,6 +183,24 @@ def analyze_with_llm(text: str) -> dict:
         part = str(data.get("summary", "")).strip()
         if part:
             summaries.append(part[:1000])
+
+        ov = str(data.get("overview", "")).strip()
+        if ov and not overviews:
+            overviews.append(ov[:600])
+        for item in data.get("objectives", []) or []:
+            value = str(item).strip()
+            if len(value) >= 8:
+                k = requirement_key(value)
+                if k not in seen_obj:
+                    seen_obj.add(k)
+                    objectives.append(value[:300])
+        for item in data.get("scope", []) or []:
+            value = str(item).strip()
+            if len(value) >= 8:
+                k = requirement_key(value)
+                if k not in seen_scope:
+                    seen_scope.add(k)
+                    scopes.append(value[:300])
 
         functional = data.get("functional")
         if not isinstance(functional, list):
@@ -204,8 +231,11 @@ def analyze_with_llm(text: str) -> dict:
         print("LLM failed on every chunk, using the regex pass instead")
         return analyze_text(text)
 
-    print("REQUIREMENTS:", len(requirements))
+    print("REQUIREMENTS:", len(requirements), "OBJ:", len(objectives), "SCOPE:", len(scopes))
     return {
         "summary": merge_summaries(summaries),
+        "overview": overviews[0] if overviews else "",
+        "objectives": objectives[:10],
+        "scope": scopes[:10],
         "requirements": requirements[:MAX_REQUIREMENTS],
     }
